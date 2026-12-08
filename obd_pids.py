@@ -9,70 +9,70 @@ PIDS: dict[str, dict] = {
         "name": "Engine RPM",
         "unit": "rpm",
         "normal": "Idle is usually 600–900. Above ~4500 under load may be hard driving.",
-        "color": "#e85d04",
+        "color": "#3b82f6",
     },
     "0D": {
         "key": "speed",
         "name": "Vehicle Speed",
         "unit": "km/h",
         "normal": "Matches road speed. 0 when parked; spikes with acceleration.",
-        "color": "#0077b6",
+        "color": "#60a5fa",
     },
     "04": {
         "key": "engine_load",
         "name": "Engine Load",
         "unit": "%",
         "normal": "Idle often 15–30%. High load climbing hills or accelerating is expected.",
-        "color": "#9b2226",
+        "color": "#2563eb",
     },
     "05": {
         "key": "coolant_temp",
         "name": "Coolant Temp",
         "unit": "°C",
         "normal": "Warm engine typically 85–105°C. Over ~110°C needs attention.",
-        "color": "#d00000",
+        "color": "#93c5fd",
     },
     "11": {
         "key": "throttle",
         "name": "Throttle Position",
         "unit": "%",
         "normal": "Idle near 0–15%. Climbs as you press the pedal.",
-        "color": "#2a9d8f",
+        "color": "#1d4ed8",
     },
     "0F": {
         "key": "intake_temp",
         "name": "Intake Air Temp",
         "unit": "°C",
         "normal": "Near outside air temp when cold; higher after heat soak.",
-        "color": "#457b9d",
+        "color": "#38bdf8",
     },
     "10": {
         "key": "maf",
         "name": "Air Flow (MAF)",
         "unit": "g/s",
         "normal": "Rises with RPM and load. Near 0–5 g/s at idle on many cars.",
-        "color": "#6a4c93",
+        "color": "#818cf8",
     },
     "42": {
         "key": "battery",
         "name": "Battery Voltage",
         "unit": "V",
         "normal": "Running engine usually 13.5–14.7 V. Below ~12.2 V at idle is weak.",
-        "color": "#2d6a4f",
+        "color": "#22c55e",
     },
     "0B": {
         "key": "map",
         "name": "Manifold Pressure",
         "unit": "kPa",
         "normal": "Vacuum at idle; rises toward atmospheric under load.",
-        "color": "#bc6c25",
+        "color": "#64748b",
     },
     "2F": {
         "key": "fuel_level",
         "name": "Fuel Level",
         "unit": "%",
         "normal": "Tank percentage if supported. Many cars hide this behind OEM PIDs.",
-        "color": "#1d3557",
+        "color": "#94a3b8",
     },
 }
 
@@ -80,29 +80,78 @@ PIDS: dict[str, dict] = {
 SUPPORT_PIDS = ("00", "20", "40", "60", "80", "A0")
 
 
+# Physically plausible ranges — reject corrupt / mis-parsed OBD frames
+VALUE_RANGES: dict[str, tuple[float, float]] = {
+    "rpm": (0, 12000),
+    "speed": (0, 350),
+    "engine_load": (0, 100),
+    "coolant_temp": (-40, 150),
+    "throttle": (0, 100),
+    "intake_temp": (-40, 120),
+    "maf": (0, 655),
+    "battery": (5.0, 20.0),
+    "map": (0, 255),
+    "fuel_level": (0, 100),
+}
+
+
+def validate_reading(key: str, value: float | None) -> float | None:
+    """Return value only if it is a number inside a realistic OBD range."""
+    if value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if num != num:  # NaN
+        return None
+    bounds = VALUE_RANGES.get(key)
+    if not bounds:
+        return None
+    lo, hi = bounds
+    if num < lo or num > hi:
+        return None
+    return num
+
+
 def decode_pid(pid: str, a: int, b: int = 0) -> float | None:
     pid = pid.upper()
+    raw: float | None = None
+    key: str | None = None
     if pid == "0C":  # RPM
-        return ((a * 256) + b) / 4.0
-    if pid == "0D":  # Speed
-        return float(a)
-    if pid == "04":  # Engine load
-        return a * 100.0 / 255.0
-    if pid == "05":  # Coolant
-        return float(a) - 40.0
-    if pid == "11":  # Throttle
-        return a * 100.0 / 255.0
-    if pid == "0F":  # Intake air
-        return float(a) - 40.0
-    if pid == "10":  # MAF
-        return ((a * 256) + b) / 100.0
-    if pid == "42":  # Control module voltage
-        return ((a * 256) + b) / 1000.0
-    if pid == "0B":  # MAP
-        return float(a)
-    if pid == "2F":  # Fuel level
-        return a * 100.0 / 255.0
-    return None
+        raw, key = ((a * 256) + b) / 4.0, "rpm"
+    elif pid == "0D":  # Speed
+        raw, key = float(a), "speed"
+    elif pid == "04":  # Engine load
+        raw, key = a * 100.0 / 255.0, "engine_load"
+    elif pid == "05":  # Coolant
+        raw, key = float(a) - 40.0, "coolant_temp"
+    elif pid == "11":  # Throttle
+        raw, key = a * 100.0 / 255.0, "throttle"
+    elif pid == "0F":  # Intake air
+        raw, key = float(a) - 40.0, "intake_temp"
+    elif pid == "10":  # MAF
+        raw, key = ((a * 256) + b) / 100.0, "maf"
+    elif pid == "42":  # Control module voltage
+        raw, key = ((a * 256) + b) / 1000.0, "battery"
+    elif pid == "0B":  # MAP
+        raw, key = float(a), "map"
+    elif pid == "2F":  # Fuel level
+        raw, key = a * 100.0 / 255.0, "fuel_level"
+    if key is None:
+        return None
+    return validate_reading(key, raw)
+
+
+def is_valid_dtc(code: str | None) -> bool:
+    if not code:
+        return False
+    code = code.strip().upper()
+    if code in ("P0000", "C0000", "B0000", "U0000"):
+        return False
+    return len(code) == 5 and code[0] in "PCBU" and all(
+        ch in "0123456789ABCDEF" for ch in code[1:]
+    )
 
 
 def parse_support_bits(data_bytes: list[int]) -> set[str]:
@@ -170,4 +219,5 @@ def decode_dtc_bytes(a: int, b: int) -> str | None:
     d2 = a & 0x0F
     d3 = (b & 0xF0) >> 4
     d4 = b & 0x0F
-    return f"{letter}{d1:X}{d2:X}{d3:X}{d4:X}"
+    code = f"{letter}{d1:X}{d2:X}{d3:X}{d4:X}"
+    return code if is_valid_dtc(code) else None

@@ -1,4 +1,4 @@
-"""Simulated car for testing without a scanner."""
+"""Simulated car for testing UI wiring — clearly marked, no fake fault codes."""
 
 from __future__ import annotations
 
@@ -8,6 +8,12 @@ import time
 
 
 class SimulatedCar:
+    """Deterministic-ish drive cycle for plumbing tests only.
+
+    Fault lists stay empty so simulated sessions never invent check-engine codes.
+    Every payload is tagged source=simulate.
+    """
+
     def __init__(self) -> None:
         self.t0 = time.time()
         self.supported = {
@@ -21,20 +27,10 @@ class SimulatedCar:
             "battery",
             "map",
         }
-        self.faults = {
-            "stored": [
-                {
-                    "code": "P0420",
-                    "meaning": "Catalyst efficiency below threshold (Bank 1). Aging cat or O2 sensors.",
-                }
-            ],
-            "pending": [],
-            "permanent": [],
-        }
+        self.faults = {"stored": [], "pending": [], "permanent": []}
 
     def tick(self) -> dict:
         t = time.time() - self.t0
-        # Gentle drive cycle: idle → accel → cruise → brake
         phase = (t % 60) / 60.0
         if phase < 0.15:
             speed = 0.0
@@ -69,5 +65,6 @@ class SimulatedCar:
             "map": round(manifold, 1),
             "supported": sorted(self.supported),
             "source": "simulate",
+            "simulated": True,
             "ts": time.time(),
         }

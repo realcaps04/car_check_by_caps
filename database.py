@@ -8,7 +8,17 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parent / "data" / "trips.db"
+import os
+
+
+def _db_path() -> Path:
+    # Vercel only allows writes under /tmp
+    if os.environ.get("VERCEL") == "1" or os.environ.get("VERCEL_URL"):
+        return Path("/tmp") / "carcheck_trips.db"
+    return Path(__file__).resolve().parent / "data" / "trips.db"
+
+
+DB_PATH = _db_path()
 
 
 def _connect() -> sqlite3.Connection:

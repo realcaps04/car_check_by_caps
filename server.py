@@ -1,23 +1,41 @@
-"""Local car dashboard API + static UI (LAN + TV mirror)."""
+"""Car dashboard API + static UI (local + Vercel HTTPS / TV mirror)."""
 
 from __future__ import annotations
 
+import os
 import socket
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
-import serial
-import serial.tools.list_ports
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import database as db
-from obd_pids import PIDS, decode_dtc_bytes, decode_pid, explain_dtc, parse_support_bits
+import live_store
+from obd_pids import (
+    PIDS,
+    decode_dtc_bytes,
+    decode_pid,
+    explain_dtc,
+    is_valid_dtc,
+    parse_support_bits,
+    validate_reading,
+)
 from simulator import SimulatedCar
+
+try:
+    import serial
+    import serial.tools.list_ports
+
+    HAS_SERIAL = True
+except ImportError:  # pragma: no cover
+    serial = None  # type: ignore
+    HAS_SERIAL = False
 
 app = FastAPI(title="Car Check Dashboard")
 app.add_middleware(
@@ -28,30 +46,22 @@ app.add_middleware(
 )
 db.init_db()
 
-STATIC = __file__.replace("server.py", "static")
-app.mount("/static", StaticFiles(directory=STATIC), name="static")
+ROOT = Path(__file__).resolve().parent
+STATIC = ROOT / "public" / "static" if (ROOT / "public" / "static").exists() else ROOT / "static"
+# On Vercel, `public/` is served by the CDN; still mount for local /api-only fallbacks
+if not live_store.is_vercel():
+    app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
 
 _sim = SimulatedCar()
 _sim_active = False
 _active_trip: int | None = None
 _serial_lock = threading.Lock()
-_serial_port: serial.Serial | None = None
+_serial_port = None
 _serial_supported: set[str] = set()
 _serial_latest: dict[str, Any] = {}
 _serial_faults: dict[str, list] = {"stored": [], "pending": [], "permanent": []}
 _serial_thread: threading.Thread | None = None
 _serial_stop = threading.Event()
-
-# Shared live feed so phone/laptop (Bluetooth host) can drive a TV viewer
-_live: dict[str, Any] = {
-    "connected": False,
-    "mode": None,
-    "label": "Disconnected",
-    "trip_id": None,
-    "reading": None,
-    "faults": {"stored": [], "pending": [], "permanent": []},
-    "updated_at": None,
-}
 
 
 def _publish_live(
@@ -62,46 +72,78 @@ def _publish_live(
     label: str | None = None,
     connected: bool | None = None,
 ) -> None:
-    if reading is not None:
-        _live["reading"] = reading
-    if faults is not None:
-        _live["faults"] = faults
-    if mode is not None:
-        _live["mode"] = mode
-    if label is not None:
-        _live["label"] = label
-    if connected is not None:
-        _live["connected"] = connected
-    _live["trip_id"] = _active_trip
-    _live["updated_at"] = time.time()
+    live_store.publish(
+        reading=reading,
+        faults=faults,
+        mode=mode,
+        label=label,
+        connected=connected,
+        trip_id=_active_trip,
+    )
 
 
-def _lan_urls(port: int = 8000) -> list[str]:
-    urls: list[str] = [f"http://127.0.0.1:{port}", f"http://localhost:{port}"]
-    seen = set(urls)
-    try:
-        hostname = socket.gethostname()
-        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
-            ip = info[4][0]
-            if ip.startswith("127."):
-                continue
-            url = f"http://{ip}:{port}"
-            if url not in seen:
-                urls.append(url)
-                seen.add(url)
-    except OSError:
-        pass
+def _request_public_origin(request: Request | None = None) -> str | None:
+    """Build the public site origin from proxy headers (Vercel) or Host."""
+    if request is not None:
+        proto = (
+            request.headers.get("x-forwarded-proto")
+            or request.url.scheme
+            or "https"
+        ).split(",")[0].strip()
+        host = (
+            request.headers.get("x-forwarded-host")
+            or request.headers.get("host")
+            or ""
+        ).split(",")[0].strip()
+        if host:
+            return f"{proto}://{host}".rstrip("/")
+
+    vercel_url = os.environ.get("VERCEL_URL")  # e.g. my-app.vercel.app
+    if vercel_url:
+        if vercel_url.startswith("http"):
+            return vercel_url.rstrip("/")
+        return f"https://{vercel_url}".rstrip("/")
+    return None
+
+
+def _public_urls(request: Request | None = None, port: int = 8000) -> list[str]:
+    """Prefer the real public HTTPS URL (Vercel). LAN IPs only as local fallback."""
+    urls: list[str] = []
+    seen: set[str] = set()
+
+    def add(url: str) -> None:
+        url = url.rstrip("/")
+        if url and url not in seen:
+            urls.append(url)
+            seen.add(url)
+
+    origin = _request_public_origin(request)
+    if origin:
+        add(origin)
+
+    # Explicit custom domain from env (optional)
+    site = os.environ.get("SITE_URL") or os.environ.get("NEXT_PUBLIC_SITE_URL")
+    if site:
+        add(site)
+
+    if live_store.is_vercel():
+        return urls or ["https://localhost"]
+
+    add(f"http://127.0.0.1:{port}")
+    add(f"http://localhost:{port}")
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 80))
         ip = s.getsockname()[0]
         s.close()
-        url = f"http://{ip}:{port}"
-        if url not in seen:
-            urls.insert(1, url)
+        add(f"http://{ip}:{port}")
     except OSError:
         pass
     return urls
+
+
+def _tv_urls(request: Request | None = None) -> list[str]:
+    return [f"{u}/?tv=1" for u in _public_urls(request)]
 
 
 class TripStart(BaseModel):
@@ -148,7 +190,26 @@ def _elm_write_read(ser: serial.Serial, cmd: str, wait: float = 0.25) -> str:
     return buf.decode("ascii", errors="ignore")
 
 
+def _elm_failed(response: str) -> bool:
+    upper = response.upper()
+    return any(
+        token in upper
+        for token in (
+            "NO DATA",
+            "UNABLE TO CONNECT",
+            "CAN ERROR",
+            "BUS INIT",
+            "STOPPED",
+            "ERROR",
+            "?",
+            "TIMEOUT",
+        )
+    )
+
+
 def _parse_mode01(response: str, pid: str) -> float | None:
+    if _elm_failed(response):
+        return None
     clean = (
         response.replace("SEARCHING...", "")
         .replace("\r", " ")
@@ -169,12 +230,16 @@ def _parse_mode01(response: str, pid: str) -> float | None:
 
 
 def _discover_supported(ser: serial.Serial) -> set[str]:
+    """Only return PIDs the ECU reports as supported — never invent fallbacks."""
     keys: set[str] = set()
     bases = [("00", 0x00), ("20", 0x20), ("40", 0x40)]
     for pid, base in bases:
         resp = _elm_write_read(ser, f"01{pid}", wait=0.4)
+        if _elm_failed(resp):
+            break
         clean = resp.replace("\r", " ").replace("\n", " ").replace(">", " ")
         parts = [p for p in clean.split() if all(c in "0123456789ABCDEFabcdef" for c in p)]
+        matched = False
         for i in range(len(parts) - 5):
             if parts[i].upper() == "41" and parts[i + 1].upper() == pid:
                 bits = [int(x, 16) for x in parts[i + 2 : i + 6]]
@@ -182,29 +247,47 @@ def _discover_supported(ser: serial.Serial) -> set[str]:
                     abs_pid = f"{base + int(off, 16):02X}"
                     if abs_pid in PIDS:
                         keys.add(PIDS[abs_pid]["key"])
+                matched = True
                 break
-        else:
+        if not matched:
             break
-    # Battery voltage via AT RV often works even if PID 42 missing
-    keys.add("battery")
-    return keys or {PIDS[p]["key"] for p in ("0C", "0D", "05", "11")}
+    return keys
+
+
+def _read_battery(ser: serial.Serial) -> float | None:
+    val = _parse_mode01(_elm_write_read(ser, "0142", wait=0.25), "42")
+    if val is not None:
+        return val
+    rv = _elm_write_read(ser, "ATRV", wait=0.25)
+    if _elm_failed(rv):
+        return None
+    digits = "".join(ch if ch.isdigit() or ch == "." else " " for ch in rv)
+    try:
+        return validate_reading("battery", float(digits.split()[0]))
+    except (IndexError, ValueError):
+        return None
 
 
 def _read_dtcs(ser: serial.Serial, mode: str) -> list[str]:
     # 03 stored, 07 pending, 0A permanent
     resp = _elm_write_read(ser, mode, wait=0.5)
+    if _elm_failed(resp) and "NO DATA" not in resp.upper():
+        # NO DATA usually means zero codes — treat as empty
+        if "NO DATA" in resp.upper():
+            return []
+        return []
+    if "NO DATA" in resp.upper():
+        return []
     clean = resp.replace("\r", " ").replace("\n", " ").replace(">", " ")
     parts = [p for p in clean.split() if all(c in "0123456789ABCDEFabcdef" for c in p)]
     codes: list[str] = []
-    # Responses like 43 NN AABB CCDD...
     i = 0
     while i < len(parts):
         hdr = parts[i].upper()
         if hdr in ("43", "47", "4A") and i + 1 < len(parts):
-            # skip count if present, then pairs
             j = i + 1
-            # Some ECUs include a count byte
-            if len(parts[j]) <= 2:
+            # Optional count byte when response is short hex tokens
+            if j < len(parts) and len(parts[j]) <= 2 and int(parts[j], 16) <= 16:
                 j += 1
             while j + 1 < len(parts):
                 try:
@@ -213,7 +296,7 @@ def _read_dtcs(ser: serial.Serial, mode: str) -> list[str]:
                 except ValueError:
                     break
                 code = decode_dtc_bytes(a, b)
-                if code:
+                if code and is_valid_dtc(code) and code not in codes:
                     codes.append(code)
                 j += 2
             i = j
@@ -237,6 +320,11 @@ def _serial_loop(port: str, baud: int) -> None:
         ]:
             _elm_write_read(ser, cmd, wait=wait)
         _serial_supported = _discover_supported(ser)
+        # Probe battery once; only list it if ECU/adapter actually returns a voltage
+        batt0 = _read_battery(ser)
+        if batt0 is not None:
+            _serial_supported.add("battery")
+
         stored = _read_dtcs(ser, "03")
         pending = _read_dtcs(ser, "07")
         permanent = _read_dtcs(ser, "0A")
@@ -251,30 +339,27 @@ def _serial_loop(port: str, baud: int) -> None:
             reading: dict[str, Any] = {
                 "supported": sorted(_serial_supported),
                 "source": "serial",
+                "simulated": False,
                 "ts": time.time(),
             }
+            live_keys: set[str] = set()
             for key in list(_serial_supported):
-                if key == "battery" and "42" not in {p for p, m in PIDS.items() if m["key"] == key}:
-                    pass
+                if key == "battery":
+                    val = _read_battery(ser)
+                    if val is not None:
+                        reading["battery"] = round(val, 2)
+                        live_keys.add("battery")
+                    continue
                 pid = pid_by_key.get(key)
                 if not pid:
                     continue
-                if key == "battery":
-                    # Prefer PID 42; fallback AT RV
-                    val = _parse_mode01(_elm_write_read(ser, "0142", wait=0.2), "42")
-                    if val is None:
-                        rv = _elm_write_read(ser, "ATRV", wait=0.2)
-                        digits = "".join(ch if ch.isdigit() or ch == "." else " " for ch in rv)
-                        try:
-                            val = float(digits.split()[0])
-                        except (IndexError, ValueError):
-                            val = None
-                    if val is not None:
-                        reading["battery"] = round(val, 2)
-                    continue
                 val = _parse_mode01(_elm_write_read(ser, f"01{pid}", wait=0.18), pid)
+                val = validate_reading(key, val)
                 if val is not None:
-                    reading[key] = round(val, 2 if key in ("maf", "battery") else 1)
+                    reading[key] = round(val, 2 if key in ("maf", "battery") else (0 if key == "rpm" else 1))
+                    live_keys.add(key)
+            # Drop PIDs that never returned a valid sample this session after a few tries
+            reading["live"] = sorted(live_keys)
             _serial_latest = reading
             _publish_live(
                 reading=reading,
@@ -298,11 +383,25 @@ def _serial_loop(port: str, baud: int) -> None:
 
 @app.get("/")
 def index():
-    return FileResponse(f"{STATIC}/index.html")
+    # Local: serve the SPA. On Vercel, `public/index.html` is served by the CDN.
+    index_path = ROOT / "public" / "index.html"
+    if not index_path.exists():
+        index_path = ROOT / "static" / "index.html"
+    return FileResponse(str(index_path))
+
+
+@app.get("/api/health")
+def health():
+    return {
+        "ok": True,
+        "vercel": live_store.is_vercel(),
+        "live_store": live_store.store_backend(),
+        "serial": HAS_SERIAL and not live_store.is_vercel(),
+    }
 
 
 @app.get("/api/meta")
-def meta():
+def meta(request: Request):
     cards = []
     for pid, meta in PIDS.items():
         cards.append(
@@ -315,29 +414,53 @@ def meta():
                 "color": meta["color"],
             }
         )
+    urls = _public_urls(request)
+    tv = _tv_urls(request)
     return {
         "cards": cards,
         "active_trip": _active_trip,
         "sim_active": _sim_active,
-        "lan_urls": _lan_urls(),
-        "tv_urls": [f"{u}/?tv=1" for u in _lan_urls()],
+        "public_origin": _request_public_origin(request),
+        "lan_urls": urls,
+        "tv_urls": tv,
+        "vercel": live_store.is_vercel(),
+        "live_store": live_store.store_backend(),
+        "serial_available": HAS_SERIAL and not live_store.is_vercel(),
+        "bluetooth_note": (
+            "Web Bluetooth needs HTTPS (Vercel provides this) or localhost, plus Chrome/Edge."
+        ),
     }
 
 
 @app.get("/api/network")
-def network_info():
-    urls = _lan_urls()
+def network_info(request: Request):
+    urls = _public_urls(request)
+    tv = _tv_urls(request)
+    backend = live_store.store_backend()
+    hint = (
+        "Open the TV link (same public HTTPS site). Connect the scanner on a phone/laptop in Chrome."
+        if live_store.is_vercel()
+        else "Open a TV URL on the same Wi‑Fi. Connect the scanner on a phone/laptop in Chrome."
+    )
+    if live_store.is_vercel() and backend == "memory":
+        hint += (
+            " Warning: set UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN on Vercel "
+            "so TV and phone share live readings across serverless instances."
+        )
     return {
         "urls": urls,
-        "tv_urls": [f"{u}/?tv=1" for u in urls],
-        "hint": "Open a TV URL on the same Wi‑Fi. Connect the scanner on a phone/laptop in Chrome.",
+        "tv_urls": tv,
+        "public_origin": _request_public_origin(request),
+        "live_store": backend,
+        "hint": hint,
     }
 
 
 @app.get("/api/live")
 def live_feed():
     """TV / second-screen mirror of whatever the Bluetooth host is publishing."""
-    if _sim_active:
+    # Local long-lived process can still drive sim/serial into the shared store
+    if _sim_active and not live_store.is_vercel():
         reading = _sim.tick()
         _publish_live(
             reading=reading,
@@ -348,7 +471,12 @@ def live_feed():
         )
         if _active_trip is not None:
             db.add_reading(_active_trip, reading)
-    elif _serial_latest and (_serial_port and _serial_port.is_open):
+    elif (
+        HAS_SERIAL
+        and _serial_latest
+        and _serial_port
+        and getattr(_serial_port, "is_open", False)
+    ):
         _publish_live(
             reading=_serial_latest,
             faults=_serial_faults,
@@ -356,7 +484,7 @@ def live_feed():
             label="Serial OBD",
             connected=True,
         )
-    return dict(_live)
+    return live_store.get_live()
 
 
 @app.post("/api/trips/start")
@@ -396,15 +524,30 @@ def trips_get(trip_id: int):
 @app.post("/api/readings")
 def readings_post(body: ReadingIn):
     trip_id = body.trip_id if body.trip_id is not None else _active_trip
+    # Keep only validated numeric sensor fields from the host
+    clean: dict[str, Any] = {
+        k: body.payload[k]
+        for k in ("supported", "live", "source", "simulated", "ts")
+        if k in body.payload
+    }
+    for key in PIDS.values():
+        k = key["key"]
+        if k in body.payload:
+            val = validate_reading(k, body.payload.get(k))
+            if val is not None:
+                clean[k] = round(val, 2 if k in ("maf", "battery") else (0 if k == "rpm" else 1))
+    if "live" not in clean:
+        clean["live"] = sorted(k for k in clean if k in {m["key"] for m in PIDS.values()})
+    prev = live_store.get_live()
     _publish_live(
-        reading=body.payload,
-        mode=body.payload.get("source") or _live.get("mode") or "ble",
-        label=_live.get("label") or "Bluetooth OBD",
+        reading=clean,
+        mode=clean.get("source") or prev.get("mode") or "ble",
+        label=prev.get("label") or "Bluetooth OBD",
         connected=True,
     )
     if trip_id is not None:
-        db.add_reading(trip_id, body.payload)
-    return {"ok": True, "trip_id": trip_id}
+        db.add_reading(trip_id, clean)
+    return {"ok": True, "trip_id": trip_id, "reading": clean}
 
 
 @app.post("/api/live/status")
@@ -428,9 +571,9 @@ def faults_post(body: FaultsIn):
         return [{"code": c, "meaning": explain_dtc(c)} for c in codes]
 
     packed = {
-        "stored": pack(body.stored),
-        "pending": pack(body.pending),
-        "permanent": pack(body.permanent),
+        "stored": pack([c for c in body.stored if is_valid_dtc(c)]),
+        "pending": pack([c for c in body.pending if is_valid_dtc(c)]),
+        "permanent": pack([c for c in body.permanent if is_valid_dtc(c)]),
     }
     _publish_live(faults=packed, connected=True)
     for kind, codes in packed.items():
@@ -469,14 +612,15 @@ def sim_stop():
 
 @app.get("/api/simulate/reading")
 def sim_reading():
-    if not _sim_active:
+    live = live_store.get_live()
+    if not _sim_active and live.get("mode") != "simulate":
         raise HTTPException(400, "Simulation not started")
     reading = _sim.tick()
     _publish_live(
         reading=reading,
         faults=_sim.faults,
         mode="simulate",
-        label="Simulation",
+        label="Simulation (not a vehicle)",
         connected=True,
     )
     if _active_trip is not None:
@@ -486,6 +630,8 @@ def sim_reading():
 
 @app.get("/api/serial/ports")
 def serial_ports():
+    if not HAS_SERIAL or live_store.is_vercel():
+        return []
     ports = [
         {"device": p.device, "description": p.description, "hwid": p.hwid}
         for p in serial.tools.list_ports.comports()
@@ -496,6 +642,11 @@ def serial_ports():
 @app.post("/api/serial/connect")
 def serial_connect(body: SerialConnect):
     global _serial_thread, _active_trip
+    if not HAS_SERIAL or live_store.is_vercel():
+        raise HTTPException(
+            400,
+            "Serial/COM is only available when running the app locally — not on Vercel. Use Bluetooth in Chrome.",
+        )
     if _serial_port and _serial_port.is_open:
         raise HTTPException(400, "Serial already connected")
     _serial_stop.clear()

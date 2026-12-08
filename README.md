@@ -1,30 +1,49 @@
 # car_check_by_caps
 
-Live OBD-II car dashboard for ELM327 Bluetooth scanners.
+Live OBD-II dashboard for ELM327 (Bluetooth) with a dark admin UI and TV mirror.
 
-- Dark theme card dashboard (speed, RPM, load, temps, throttle, MAF, battery, DTCs)
-- Easy Bluetooth connect from Chrome/Edge
-- TV mode: connect scanner on phone/laptop, mirror live cards on a TV over the same Wi‑Fi
-- Trips saved to SQLite
-- Optional read-only MCP server (`mcp_server.py`)
-
-## Run
+## Local run
 
 ```bash
 py -3 -m pip install -r requirements.txt
 py -3 -m uvicorn server:app --host 0.0.0.0 --port 8000
 ```
 
-Or double-click `run.bat` on Windows.
+Open `http://127.0.0.1:8000` (Chrome/Edge).
 
-Open:
+## Vercel deploy (HTTPS + accurate QR links)
 
-- Host (Bluetooth): `http://127.0.0.1:8000`
-- TV mirror: `http://<your-lan-ip>:8000/?tv=1` (QR shown on the host page)
+Web Bluetooth **requires HTTPS** — Vercel is a good fit.
 
-## Flow
+1. Push this repo to GitHub.
+2. Import the project in [Vercel](https://vercel.com).
+3. Add env vars (Project → Settings → Environment Variables):
 
-1. Ignition ON, plug ELM327, close other OBD apps
-2. On phone/laptop Chrome → **Connect scanner**
-3. On TV browser → open the TV link (same Wi‑Fi)
-4. Analyze live cards on the big screen while Bluetooth stays on the host device
+| Name | Required | Purpose |
+|------|----------|---------|
+| `UPSTASH_REDIS_REST_URL` | **Yes for TV mirror** | Shared live readings between phone and TV |
+| `UPSTASH_REDIS_REST_TOKEN` | **Yes for TV mirror** | Auth for Upstash |
+| `SITE_URL` | Optional | Force public URL, e.g. `https://your-domain.vercel.app` |
+
+4. Create a free Redis DB at [Upstash](https://upstash.com) → copy REST URL + TOKEN into Vercel → Redeploy.
+
+5. Open your Vercel URL in **Chrome/Edge** on the phone/laptop → **Connect scanner**.
+
+6. On the TV, scan the **QR** (it encodes your real `https://….vercel.app/?tv=1` link, not a LAN IP).
+
+### What works on Vercel
+
+- Live dashboard UI (CDN `public/`)
+- API under `/api/*`
+- Web Bluetooth OBD from the browser (HTTPS)
+- TV mirror via shared Upstash live store
+- Simulation (marked as not vehicle data)
+
+### What does **not** work on Vercel
+
+- Serial / COM ports (no USB hardware in the cloud) — use Bluetooth in Chrome instead
+- Long-lived local-only processes
+
+## QR / TV link accuracy
+
+The QR always uses the **page origin** (`https://your-app.vercel.app/?tv=1`), so custom domains and production URLs stay correct. LAN IPs are only used as a local-dev fallback.
