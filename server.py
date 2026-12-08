@@ -11,7 +11,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -26,6 +26,7 @@ from obd_pids import (
     parse_support_bits,
     validate_reading,
 )
+from report_pdf import build_report_pdf
 from simulator import SimulatedCar
 
 try:
@@ -45,6 +46,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 db.init_db()
+# Never keep simulation dummy trips around in Trip overview
+try:
+    db.purge_simulate_trips()
+    db.close_stale_trips(None)
+except Exception:
+    pass
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "public" / "static" if (ROOT / "public" / "static").exists() else ROOT / "static"
@@ -71,6 +78,7 @@ def _publish_live(
     mode: str | None = None,
     label: str | None = None,
     connected: bool | None = None,
+    trip_id: int | None = None,
 ) -> None:
     live_store.publish(
         reading=reading,
@@ -78,7 +86,7 @@ def _publish_live(
         mode=mode,
         label=label,
         connected=connected,
-        trip_id=_active_trip,
+        trip_id=_active_trip if trip_id is None else trip_id,
     )
 
 
@@ -170,6 +178,23 @@ class SerialConnect(BaseModel):
 
 class ClearCodesIn(BaseModel):
     confirm: bool = False
+
+
+class ProbeIn(BaseModel):
+    """Single-PID probe — key (rpm) or hex PID (0C)."""
+
+    key: str | None = None
+    pid: str | None = None
+
+
+class ReportIn(BaseModel):
+    car_label: str = "My car"
+    source: str | None = None
+    trip_id: int | None = None
+    simulated: bool = False
+    notes: str = ""
+    reading: dict[str, Any] = Field(default_factory=dict)
+    faults: dict[str, list] = Field(default_factory=dict)
 
 
 def _elm_write_read(ser: serial.Serial, cmd: str, wait: float = 0.25) -> str:
@@ -390,6 +415,22 @@ def index():
     return FileResponse(str(index_path))
 
 
+@app.get("/favicon.ico")
+@app.get("/favicon.svg")
+@app.get("/favicon.png")
+def favicon(request: Request):
+    """Browsers often request /favicon.ico at the site root."""
+    name = request.url.path.rsplit("/", 1)[-1]
+    for folder in (STATIC, ROOT / "static", ROOT / "public" / "static"):
+        # Prefer matching file; fall back to svg then png
+        candidates = [folder / name, folder / "favicon.svg", folder / "favicon.png"]
+        for path in candidates:
+            if path.exists():
+                media = "image/svg+xml" if path.suffix == ".svg" else "image/png"
+                return FileResponse(str(path), media_type=media)
+    raise HTTPException(404, "Favicon not found")
+
+
 @app.get("/api/health")
 def health():
     return {
@@ -458,19 +499,23 @@ def network_info(request: Request):
 
 @app.get("/api/live")
 def live_feed():
-    """TV / second-screen mirror of whatever the Bluetooth host is publishing."""
-    # Local long-lived process can still drive sim/serial into the shared store
-    if _sim_active and not live_store.is_vercel():
+    """TV / second-screen mirror of whatever the Bluetooth host is publishing.
+
+    Locally, a simulate session keeps ticking here so http://127.0.0.1:8000/?tv=1
+    stays live even if the host tab is only publishing intermittently.
+    """
+    live = live_store.get_live()
+    if _sim_active or live.get("mode") == "simulate":
         reading = _sim.tick()
         _publish_live(
             reading=reading,
             faults=_sim.faults,
             mode="simulate",
-            label="Simulation",
+            label="Simulation (not a vehicle)",
             connected=True,
+            trip_id=None,
         )
-        if _active_trip is not None:
-            db.add_reading(_active_trip, reading)
+        # Simulation readings are never persisted as trip rows
     elif (
         HAS_SERIAL
         and _serial_latest
@@ -490,6 +535,9 @@ def live_feed():
 @app.post("/api/trips/start")
 def trips_start(body: TripStart):
     global _active_trip
+    # Simulation must never create Trip overview rows
+    if body.source == "simulate" or body.car_label == "Simulated car":
+        raise HTTPException(400, "Simulation is not saved as a trip")
     _active_trip = db.start_trip(body.car_label, body.source)
     return {"trip_id": _active_trip}
 
@@ -504,8 +552,13 @@ def trips_end(trip_id: int):
 
 
 @app.get("/api/trips")
-def trips_list(limit: int = 20):
-    return db.list_trips(limit)
+def trips_list(limit: int = 20, include_simulate: bool = False):
+    # Close abandoned sessions so overview never shows fake "Live / Recording…"
+    try:
+        db.close_stale_trips(_active_trip)
+    except Exception:
+        pass
+    return db.list_trips(limit, include_simulate=include_simulate)
 
 
 @app.get("/api/trips/compare")
@@ -538,13 +591,22 @@ def readings_post(body: ReadingIn):
                 clean[k] = round(val, 2 if k in ("maf", "battery") else (0 if k == "rpm" else 1))
     if "live" not in clean:
         clean["live"] = sorted(k for k in clean if k in {m["key"] for m in PIDS.values()})
+    is_sim = bool(
+        clean.get("simulated")
+        or clean.get("source") == "simulate"
+        or _sim_active
+    )
     prev = live_store.get_live()
     _publish_live(
         reading=clean,
-        mode=clean.get("source") or prev.get("mode") or "ble",
-        label=prev.get("label") or "Bluetooth OBD",
+        mode="simulate" if is_sim else (clean.get("source") or prev.get("mode") or "ble"),
+        label="Simulation (not a vehicle)" if is_sim else (prev.get("label") or "Bluetooth OBD"),
         connected=True,
+        trip_id=None if is_sim else trip_id,
     )
+    # Never persist simulation samples into Trip overview
+    if is_sim:
+        return {"ok": True, "trip_id": None, "reading": clean, "persisted": False}
     if trip_id is not None:
         db.add_reading(trip_id, clean)
     return {"ok": True, "trip_id": trip_id, "reading": clean}
@@ -589,17 +651,21 @@ def dtc_explain(code: str):
 
 @app.post("/api/simulate/start")
 def sim_start():
+    """Begin (or resume) a simulated session. Idempotent.
+
+    Simulation is UI-only — it is NOT saved into Trip overview (no dummy trips).
+    """
     global _sim_active, _active_trip
     _sim_active = True
-    if _active_trip is None:
-        _active_trip = db.start_trip("Simulated car", "simulate")
+    # Keep any real active trip untouched; sim uses no durable trip row
     _publish_live(
         faults=_sim.faults,
         mode="simulate",
-        label="Simulation",
+        label="Simulation (not a vehicle)",
         connected=True,
+        trip_id=None,
     )
-    return {"ok": True, "trip_id": _active_trip, "faults": _sim.faults}
+    return {"ok": True, "trip_id": None, "faults": _sim.faults, "persisted": False}
 
 
 @app.post("/api/simulate/stop")
@@ -612,9 +678,21 @@ def sim_stop():
 
 @app.get("/api/simulate/reading")
 def sim_reading():
+    """Return the next simulated sample (not written to Trip overview)."""
+    global _sim_active
     live = live_store.get_live()
     if not _sim_active and live.get("mode") != "simulate":
-        raise HTTPException(400, "Simulation not started")
+        _sim_active = True
+        _publish_live(
+            faults=_sim.faults,
+            mode="simulate",
+            label="Simulation (not a vehicle)",
+            connected=True,
+            trip_id=None,
+        )
+    else:
+        _sim_active = True
+
     reading = _sim.tick()
     _publish_live(
         reading=reading,
@@ -622,10 +700,9 @@ def sim_reading():
         mode="simulate",
         label="Simulation (not a vehicle)",
         connected=True,
+        trip_id=None,
     )
-    if _active_trip is not None:
-        db.add_reading(_active_trip, reading)
-    return {"reading": reading, "faults": _sim.faults}
+    return {"reading": reading, "faults": _sim.faults, "trip_id": None, "persisted": False}
 
 
 @app.get("/api/serial/ports")
@@ -685,6 +762,51 @@ def serial_reading():
     return {"reading": _serial_latest, "faults": _serial_faults}
 
 
+@app.post("/api/serial/probe")
+def serial_probe(body: ProbeIn):
+    """Read one OBD PID from the open serial session."""
+    if not HAS_SERIAL or live_store.is_vercel():
+        raise HTTPException(400, "Serial probe is only available on the local host")
+    if not (_serial_port and getattr(_serial_port, "is_open", False)):
+        raise HTTPException(400, "Connect Serial first")
+
+    pid = (body.pid or "").upper().strip()
+    key = (body.key or "").strip()
+    meta = None
+    if pid and pid in PIDS:
+        meta = PIDS[pid]
+        key = meta["key"]
+    elif key:
+        for p, m in PIDS.items():
+            if m["key"] == key:
+                pid = p
+                meta = m
+                break
+    if not meta or not pid:
+        raise HTTPException(400, "Unknown sensor — pass a valid key or PID")
+
+    with _serial_lock:
+        if key == "battery":
+            val = _read_battery(_serial_port)
+            raw = None
+        else:
+            raw = _elm_write_read(_serial_port, f"01{pid}", wait=0.45)
+            val = validate_reading(key, _parse_mode01(raw, pid))
+
+    ok = val is not None
+    return {
+        "ok": ok,
+        "key": key,
+        "pid": pid,
+        "name": meta["name"],
+        "unit": meta["unit"],
+        "normal": meta["normal"],
+        "value": None if val is None else round(val, 2 if key in ("maf", "battery") else (0 if key == "rpm" else 1)),
+        "raw": raw,
+        "message": "OK" if ok else "No valid response from ECU for this PID",
+    }
+
+
 @app.post("/api/codes/clear")
 def clear_codes(body: ClearCodesIn):
     """Never clears without explicit confirm=true."""
@@ -700,6 +822,101 @@ def clear_codes(body: ClearCodesIn):
         "ok": False,
         "message": "No serial session. For BLE, clear must be sent from the browser after your confirm.",
     }
+
+
+@app.post("/api/report/pdf")
+def report_pdf(body: ReportIn):
+    """Build a simple, validated diagnostic PDF from the current scan snapshot."""
+    reading = dict(body.reading or {})
+    # Prefer shared live snapshot when client sends an empty reading
+    if not any(k in reading for k in {m["key"] for m in PIDS.values()}):
+        live = live_store.get_live()
+        if live.get("reading"):
+            reading = dict(live["reading"])
+        if not body.faults:
+            body.faults = live.get("faults") or {}
+
+    # Keep only validated numeric fields — never invent values for the PDF
+    clean: dict[str, Any] = {}
+    for meta in PIDS.values():
+        key = meta["key"]
+        val = validate_reading(key, reading.get(key))
+        if val is not None:
+            clean[key] = round(val, 2 if key in ("maf", "battery") else (0 if key == "rpm" else 1))
+    for keep in ("supported", "live", "source", "simulated", "ts"):
+        if keep in reading:
+            clean[keep] = reading[keep]
+
+    simulated = bool(
+        body.simulated
+        or clean.get("simulated")
+        or clean.get("source") == "simulate"
+        or body.source == "simulate"
+    )
+    has_sensors = any(k in clean for k in {m["key"] for m in PIDS.values()})
+    has_faults = any(body.faults.get(k) for k in ("stored", "pending", "permanent"))
+    if not has_sensors and not has_faults:
+        raise HTTPException(400, "No scan data to export. Connect a scanner or run a session first.")
+
+    pdf_bytes = build_report_pdf(
+        {
+            "car_label": body.car_label,
+            "source": body.source or clean.get("source"),
+            "trip_id": body.trip_id if body.trip_id is not None else _active_trip,
+            "simulated": simulated,
+            "notes": body.notes,
+            "reading": clean,
+            "faults": body.faults,
+        }
+    )
+    stamp = datetime_stamp()
+    filename = f"car-check-report-{stamp}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/trips/{trip_id}/report.pdf")
+def trip_report_pdf(trip_id: int):
+    trip = db.get_trip(trip_id)
+    if not trip:
+        raise HTTPException(404, "Trip not found")
+    readings = trip.get("readings") or []
+    latest = readings[-1] if readings else {}
+    # Merge max/latest useful snapshot: use last reading payload
+    reading = {k: v for k, v in latest.items() if k != "ts"}
+    faults_map: dict[str, list] = {"stored": [], "pending": [], "permanent": []}
+    for snap in trip.get("faults") or []:
+        kind = snap.get("kind")
+        if kind in faults_map:
+            faults_map[kind] = snap.get("codes") or faults_map[kind]
+
+    pdf_bytes = build_report_pdf(
+        {
+            "car_label": trip.get("car_label") or "My car",
+            "source": trip.get("source"),
+            "trip_id": trip_id,
+            "simulated": trip.get("source") == "simulate",
+            "reading": reading,
+            "faults": faults_map,
+            "notes": f"Trip started {trip.get('started_at') or '—'}. Samples: {len(readings)}.",
+        }
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="car-check-trip-{trip_id}.pdf"'
+        },
+    )
+
+
+def datetime_stamp() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
 
 
 if __name__ == "__main__":

@@ -117,13 +117,64 @@ def add_faults(trip_id: int | None, kind: str, codes: list[dict]) -> None:
         )
 
 
-def list_trips(limit: int = 20) -> list[dict]:
+def list_trips(limit: int = 20, *, include_simulate: bool = False) -> list[dict]:
+    """List real vehicle trips only by default (no simulation dummy rows)."""
     with get_db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM trips ORDER BY id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
+        if include_simulate:
+            rows = conn.execute(
+                "SELECT * FROM trips ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM trips
+                WHERE IFNULL(source, '') != 'simulate'
+                  AND IFNULL(car_label, '') != 'Simulated car'
+                ORDER BY id DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
         return [dict(r) for r in rows]
+
+
+def close_stale_trips(active_trip_id: int | None = None) -> int:
+    """Mark abandoned open trips as ended so they don't stay 'Live' forever."""
+    now = datetime.now(timezone.utc).isoformat()
+    with get_db() as conn:
+        if active_trip_id is None:
+            cur = conn.execute(
+                "UPDATE trips SET ended_at = ? WHERE ended_at IS NULL",
+                (now,),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE trips SET ended_at = ? WHERE ended_at IS NULL AND id != ?",
+                (now, active_trip_id),
+            )
+        return int(cur.rowcount or 0)
+
+
+def purge_simulate_trips() -> int:
+    """Delete all simulation / dummy trips and their readings."""
+    with get_db() as conn:
+        ids = [
+            r["id"]
+            for r in conn.execute(
+                """
+                SELECT id FROM trips
+                WHERE IFNULL(source, '') = 'simulate'
+                   OR IFNULL(car_label, '') = 'Simulated car'
+                """
+            ).fetchall()
+        ]
+        if not ids:
+            return 0
+        qmarks = ",".join("?" * len(ids))
+        conn.execute(f"DELETE FROM readings WHERE trip_id IN ({qmarks})", ids)
+        conn.execute(f"DELETE FROM fault_snapshots WHERE trip_id IN ({qmarks})", ids)
+        conn.execute(f"DELETE FROM trips WHERE id IN ({qmarks})", ids)
+        return len(ids)
 
 
 def get_trip(trip_id: int) -> dict | None:

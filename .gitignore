@@ -10,3 +10,6 @@ data/*.db-*
 *.log
 .idea/
 .vscode/
+
+.vercel
+.env*

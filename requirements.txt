@@ -3,4 +3,5 @@ uvicorn[standard]==0.34.0
 pyserial==3.5
 mcp==1.6.0
 httpx==0.28.1
+fpdf2==2.8.2
 # Vercel uses the same API deps; Serial is ignored in cloud, Bluetooth runs in the browser.

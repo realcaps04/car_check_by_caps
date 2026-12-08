@@ -16,7 +16,14 @@ const VALUE_RANGES = {
   fuel_level: [0, 100],
 };
 
-const params = new URLSearchParams(location.search);
+function readTvFlag() {
+  // Accept ?tv=1, ?tv=true, and tolerate accidental spaces like "?tv=1 "
+  const raw = new URLSearchParams(location.search).get("tv");
+  if (raw == null) return false;
+  const v = String(raw).trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes" || v === "tv";
+}
+
 const state = {
   mode: null,
   tripId: null,
@@ -28,9 +35,12 @@ const state = {
   pollTimer: null,
   ble: { device: null, characteristic: null, buffer: "" },
   pendingResolve: null,
-  isTv: params.get("tv") === "1",
+  isTv: readTvFlag(),
   tvUrl: "",
   lastReading: null,
+  reportSnapshot: null, // kept after disconnect so PDF can still be downloaded
+  probeBusy: false,
+  uiMode: "vehicle", // "vehicle" | "simulate" — toggle before connecting
 };
 
 const $ = (id) => document.getElementById(id);
@@ -109,10 +119,12 @@ function clearLiveDisplay() {
   state.history = {};
   state.cards = [];
   setSimBanner(false);
+  syncProbeButtons();
   renderVisibleSensors();
   drawMainChart();
   drawBarChart();
   renderFaults({ stored: [], pending: [], permanent: [] });
+  updatePdfButton();
 }
 
 function sparkline(canvas, values, color = "#3b82f6") {
@@ -358,6 +370,162 @@ function renderCardsMeta(cards) {
   state.catalog = cards;
   // Do not render speculative sensors until the ECU returns validated samples.
   renderVisibleSensors();
+  renderProbeGrid();
+}
+
+function renderProbeGrid() {
+  const grid = $("probeGrid");
+  if (!grid) return;
+  grid.innerHTML = "";
+  for (const c of state.catalog) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "probe-chip";
+    btn.dataset.key = c.key;
+    btn.textContent = c.name;
+    btn.title = `PID ${c.pid} · ${c.unit}`;
+    btn.disabled = !state.mode;
+    btn.addEventListener("click", () => probeSensor(c.key).catch((e) => {
+      showProbeResult({
+        ok: false,
+        key: c.key,
+        name: c.name,
+        pid: c.pid,
+        unit: c.unit,
+        normal: c.normal,
+        message: e.message || "Probe failed",
+      });
+    }));
+    grid.appendChild(btn);
+  }
+  syncProbeButtons();
+}
+
+function syncProbeButtons() {
+  const grid = $("probeGrid");
+  if (!grid) return;
+  const on = !!state.mode;
+  grid.querySelectorAll(".probe-chip").forEach((btn) => {
+    btn.disabled = !on || state.probeBusy;
+  });
+  const hintEl = $("probeHint");
+  if (hintEl) {
+    if (!state.mode) {
+      hintEl.textContent = "Connect a scanner (or Simulation), then tap a sensor to read only that PID from the vehicle.";
+    } else if (state.mode === "simulate") {
+      hintEl.textContent = "Simulation mode — individual checks show the current synthetic value for that sensor.";
+    } else {
+      hintEl.textContent = "Tap any sensor to query only that PID. Useful when you want to verify one reading at a time.";
+    }
+  }
+}
+
+function showProbeResult(result) {
+  const box = $("probeResult");
+  if (!box) return;
+  const grid = $("probeGrid");
+  grid?.querySelectorAll(".probe-chip").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.key === result.key);
+    if (btn.dataset.key === result.key) {
+      btn.classList.toggle("ok", !!result.ok);
+      btn.classList.toggle("fail", !result.ok);
+    }
+  });
+  if (result.waiting) {
+    box.innerHTML = `
+      <div class="probe-result-main">
+        <span class="probe-result-name">${result.name || result.key}</span>
+        <span class="probe-result-pid">PID ${result.pid || "—"}</span>
+      </div>
+      <div class="probe-result-status wait">Reading…</div>
+    `;
+    return;
+  }
+  const valueHtml = result.ok && result.value != null
+    ? `<div class="probe-result-value">${fmtValue(result.key, result.value)}<span class="unit">${result.unit || ""}</span></div>`
+    : `<div class="probe-result-value" style="font-size:1.1rem;color:var(--muted)">No valid value</div>`;
+  box.innerHTML = `
+    <div class="probe-result-main">
+      <span class="probe-result-name">${result.name || result.key}</span>
+      <span class="probe-result-pid">PID ${result.pid || "—"}</span>
+    </div>
+    ${valueHtml}
+    <p class="probe-result-meta">${result.normal || ""}</p>
+    <div class="probe-result-status ${result.ok ? "ok" : "fail"}">${result.ok ? "Valid reading" : (result.message || "No data")}</div>
+  `;
+}
+
+async function probeSensor(key) {
+  const meta = state.catalog.find((c) => c.key === key);
+  if (!meta) throw new Error("Unknown sensor");
+  if (!state.mode) throw new Error("Connect a scanner or start Simulation first");
+  if (state.probeBusy) throw new Error("Another individual check is still running");
+
+  state.probeBusy = true;
+  syncProbeButtons();
+  showProbeResult({ waiting: true, key, name: meta.name, pid: meta.pid, unit: meta.unit });
+
+  try {
+    let value = null;
+    let message = "No valid response";
+
+    if (state.mode === "ble") {
+      if (!state.ble.characteristic) throw new Error("Bluetooth not connected");
+      if (key === "battery") {
+        value = parseMode01(await bleSend("0142", 1200), "42");
+        if (value == null) {
+          const rv = await bleSend("ATRV", 900);
+          if (!elmFailed(rv)) {
+            const m = rv.match(/([\d.]+)\s*V?/i);
+            if (m) value = validateValue("battery", parseFloat(m[1]));
+          }
+        }
+      } else {
+        value = parseMode01(await bleSend(`01${meta.pid}`, 1200), meta.pid);
+      }
+      message = value != null ? "OK" : "ECU returned no usable data for this PID";
+    } else if (state.mode === "serial") {
+      const res = await api("/api/serial/probe", {
+        method: "POST",
+        body: JSON.stringify({ key, pid: meta.pid }),
+      });
+      value = validateValue(key, res.value);
+      message = res.message || message;
+    } else if (state.mode === "simulate") {
+      const r = await api("/api/simulate/reading");
+      value = validateValue(key, r.reading?.[key]);
+      message = value != null ? "Simulated sample" : "Not present in simulated frame";
+    } else {
+      throw new Error("Unsupported connection mode");
+    }
+
+    const ok = value != null;
+    if (ok) {
+      // Fold into the live cards so individual checks also update the dashboard
+      updateReading({
+        ...(state.lastReading || {}),
+        [key]: value,
+        source: state.mode,
+        simulated: state.mode === "simulate",
+        supported: [...state.supported],
+        ts: Date.now() / 1000,
+      });
+    }
+
+    showProbeResult({
+      ok,
+      key,
+      name: meta.name,
+      pid: meta.pid,
+      unit: meta.unit,
+      normal: meta.normal,
+      value,
+      message,
+    });
+  } finally {
+    state.probeBusy = false;
+    syncProbeButtons();
+  }
 }
 
 function updateReading(reading) {
@@ -385,6 +553,14 @@ function updateReading(reading) {
   }
   next.live = liveNow;
   state.lastReading = next;
+  state.reportSnapshot = {
+    car_label: $("carLabel")?.value.trim() || "My car",
+    source: next.source || state.mode,
+    trip_id: state.tripId,
+    simulated: next.source === "simulate" || state.mode === "simulate",
+    reading: next,
+    faults: collectFaultsFromDom(),
+  };
 
   // Rebuild visible UI from confirmed live keys only
   const prevKeys = [...cardsEl.querySelectorAll(".card")].map((el) => el.dataset.key).join(",");
@@ -414,6 +590,7 @@ function updateReading(reading) {
   }
   drawMainChart();
   drawBarChart();
+  updatePdfButton();
 }
 
 function renderFaults(faults) {
@@ -440,6 +617,14 @@ function renderFaults(faults) {
   badge.classList.toggle("has", total > 0);
   const clearBtn = $("btnClearCodes");
   if (clearBtn) clearBtn.disabled = !state.mode || state.mode === "simulate" || state.isTv;
+  if (state.reportSnapshot) {
+    state.reportSnapshot.faults = {
+      stored: (faults?.stored || []).filter((f) => isValidDtc(f.code || f)),
+      pending: (faults?.pending || []).filter((f) => isValidDtc(f.code || f)),
+      permanent: (faults?.permanent || []).filter((f) => isValidDtc(f.code || f)),
+    };
+  }
+  updatePdfButton();
 }
 
 async function api(path, opts) {
@@ -478,15 +663,98 @@ async function startTrip(source) {
   $("tripMeta").textContent = `Active trip #${state.tripId}`;
 }
 
+function updatePdfButton() {
+  const btn = $("btnPdf");
+  if (!btn) return;
+  const snap = state.reportSnapshot;
+  const hasData = Boolean(
+    snap &&
+      ((snap.reading && Object.keys(snap.reading).some((k) => VALUE_RANGES[k])) ||
+        Object.values(snap.faults || {}).some((list) => list?.length))
+  );
+  btn.disabled = state.isTv || !hasData;
+}
+
+async function downloadPdfReport() {
+  const btn = $("btnPdf");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Preparing PDF…";
+  }
+  try {
+    const snap = state.reportSnapshot || {};
+    const faults = snap.faults?.stored || snap.faults?.pending || snap.faults?.permanent
+      ? snap.faults
+      : collectFaultsFromDom();
+    const simulated = Boolean(
+      snap.simulated || state.mode === "simulate" || state.lastReading?.source === "simulate"
+    );
+    const source = snap.source || state.lastReading?.source || state.mode || "ble";
+    const reading = { ...(snap.reading || state.lastReading || {}) };
+    // Strip non-sensor noise; server also re-validates every numeric field
+    const payload = {
+      car_label: $("carLabel")?.value.trim() || snap.car_label || "My car",
+      source,
+      trip_id: snap.trip_id ?? state.tripId,
+      simulated,
+      notes: simulated
+        ? "Generated while Simulation mode was active. Values are demo data, not vehicle OBD."
+        : "Snapshot of validated live readings from this session. Re-check before any repair decision.",
+      reading,
+      faults,
+    };
+    const res = await fetch("/api/report/pdf", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `car-check-report-${Date.now()}.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    alert(e.message || "Could not build PDF report");
+  } finally {
+    if (btn) {
+      btn.textContent = "Download PDF report";
+      updatePdfButton();
+    }
+  }
+}
+
+function collectFaultsFromDom() {
+  const out = { stored: [], pending: [], permanent: [] };
+  for (const kind of Object.keys(out)) {
+    const ul = $(`fault${kind[0].toUpperCase()}${kind.slice(1)}`);
+    if (!ul) continue;
+    ul.querySelectorAll("li code").forEach((codeEl) => {
+      const code = codeEl.textContent.trim();
+      const meaning = codeEl.parentElement?.querySelector(".meaning")?.textContent?.trim() || "";
+      if (code) out[kind].push({ code, meaning });
+    });
+  }
+  return out;
+}
+
 async function refreshTrips() {
   if (state.isTv) return;
   const trips = await api("/api/trips?limit=12");
   const body = $("tripBody");
-  if (!trips.length) {
-    body.innerHTML = `<tr><td colspan="6" class="muted">No trips yet</td></tr>`;
+  // Extra client guard: never render simulation dummy rows
+  const real = trips.filter(
+    (t) => t.source !== "simulate" && t.car_label !== "Simulated car"
+  );
+  if (!real.length) {
+    body.innerHTML = `<tr><td colspan="6" class="muted">No real vehicle trips yet. Simulation sessions are not saved here.</td></tr>`;
     return;
   }
-  body.innerHTML = trips
+  body.innerHTML = real
     .map((t) => {
       let summary = "—";
       try {
@@ -501,7 +769,7 @@ async function refreshTrips() {
         <td>${t.source || ""}</td>
         <td>${t.car_label || ""}</td>
         <td><span class="status-chip ${live ? "on" : "off"}">${live ? "Live" : "Ended"}</span></td>
-        <td>${summary}</td>
+        <td>${summary} · <a class="trip-pdf" href="/api/trips/${t.id}/report.pdf" target="_blank" rel="noopener">PDF</a></td>
       </tr>`;
     })
     .join("");
@@ -531,6 +799,7 @@ async function disconnectAll() {
   state.ble = { device: null, characteristic: null, buffer: "" };
   if ($("btnDisconnect")) $("btnDisconnect").disabled = true;
   if ($("btnClearCodes")) $("btnClearCodes").disabled = true;
+  if ($("btnSim")) $("btnSim").textContent = "Start simulation";
   setStatus(null, "Disconnected");
   $("tripMeta").textContent = "No active trip";
   clearLiveDisplay();
@@ -541,49 +810,76 @@ async function disconnectAll() {
 function setTvMode(on) {
   state.isTv = on;
   document.body.classList.toggle("tv-mode", on);
-  const url = new URL(location.href);
-  if (on) url.searchParams.set("tv", "1");
-  else url.searchParams.delete("tv");
-  history.replaceState({}, "", url);
   if (on) {
+    history.replaceState({}, "", `${location.pathname || "/"}?tv=1`);
     stopPolling();
     state.mode = "tv";
     setStatus(null, "TV mirror");
+    $("tvBanner")?.classList.remove("hidden");
     startTvMirror();
+  } else {
+    stopPolling();
+    location.href = location.pathname || "/";
+  }
+}
+
+async function pollTvLiveOnce() {
+  const wait = $("tvWait");
+  try {
+    const live = await api("/api/live");
+    const hasReading =
+      live &&
+      live.connected &&
+      live.reading &&
+      !live.reading.error &&
+      typeof live.reading === "object";
+
+    // Ignore stale snapshots older than 15s (host stopped)
+    const ageMs = live.updated_at ? Date.now() - Number(live.updated_at) * 1000 : 0;
+    const fresh = !live.updated_at || ageMs < 15000 || live.mode === "simulate";
+
+    if (hasReading && fresh) {
+      setStatus("live", live.label || "Live from host");
+      if (wait) wait.textContent = live.label || "Live";
+      updateReading(live.reading);
+      renderFaults(live.faults || { stored: [], pending: [], permanent: [] });
+      $("tripMeta").textContent = live.trip_id
+        ? `Mirroring trip #${live.trip_id}`
+        : "Live mirror";
+      return true;
+    }
+
+    setStatus(null, "Waiting for host");
+    if (wait) {
+      wait.textContent = "Waiting for host… Open the main page and Connect scanner / Simulation";
+    }
+    return false;
+  } catch (_) {
+    setStatus("err", "TV link lost — is the server running on :8000?");
+    if (wait) wait.textContent = "Cannot reach /api/live";
+    return false;
   }
 }
 
 function startTvMirror() {
   stopPolling();
-  state.pollTimer = setInterval(async () => {
-    try {
-      const live = await api("/api/live");
-      const wait = $("tvWait");
-      if (live.connected && live.reading && !live.reading.error) {
-        setStatus("live", live.label || "Live from host");
-        if (wait) wait.textContent = live.label || "Live";
-        updateReading(live.reading);
-        renderFaults(live.faults || { stored: [], pending: [], permanent: [] });
-        $("tripMeta").textContent = live.trip_id ? `Mirroring trip #${live.trip_id}` : "Live mirror";
-      } else {
-        if (state.liveKeys.size) clearLiveDisplay();
-        setStatus(null, "Waiting for host");
-        if (wait) wait.textContent = "Waiting for Bluetooth host…";
-      }
-    } catch (_) {
-      setStatus("err", "TV link lost");
-    }
-  }, 500);
+  state.mode = "tv";
+  document.body.classList.add("tv-mode");
+  $("tvBanner")?.classList.remove("hidden");
+  // Immediate first paint, then steady poll
+  pollTvLiveOnce();
+  state.pollTimer = setInterval(() => {
+    if (!state.isTv) return;
+    pollTvLiveOnce();
+  }, 400);
 }
 
 function buildLiveTvUrl(meta = {}) {
-  // Always prefer the page's real origin so Vercel/custom domain QR codes stay accurate.
-  // Web Bluetooth also requires HTTPS (or localhost) — Vercel provides HTTPS.
-  const origin = (meta.public_origin || location.origin || "").replace(/\/$/, "");
-  const tvPath = "/?tv=1";
-  if (origin) return `${origin}${tvPath}`;
-  const fromApi = (meta.tv_urls || []).find((u) => /^https:\/\//i.test(u));
-  return fromApi || `${location.origin}/?tv=1`;
+  // Exact local/dev TV link users expect: http://127.0.0.1:8000/?tv=1
+  const origin = String(location.origin || meta.public_origin || "http://127.0.0.1:8000")
+    .trim()
+    .replace(/\/$/, "");
+  return `${origin}/?tv=1`;
 }
 
 function renderTvQr(url) {
@@ -640,28 +936,58 @@ function tickClock() {
 
 /* ---------------- Simulation ---------------- */
 async function startSim() {
-  await disconnectAll();
-  const data = await api("/api/simulate/start", { method: "POST" });
+  stopPolling();
+  // Soft reset UI without fighting a stop/start race on the server
+  if (state.mode && state.mode !== "simulate") {
+    await disconnectAll();
+  } else if (state.mode === "simulate") {
+    try { await api("/api/simulate/stop", { method: "POST", body: "{}" }); } catch (_) {}
+    stopPolling();
+  }
+
+  const data = await api("/api/simulate/start", { method: "POST", body: "{}" });
   state.mode = "simulate";
   state.tripId = data.trip_id;
   state.supported = new Set();
   state.liveKeys = new Set();
   state.history = {};
-  $("tripMeta").textContent = `Active trip #${state.tripId} (simulation)`;
-  $("btnDisconnect").disabled = false;
+  state.tripId = null;
+  applyUiMode("simulate", { silent: true });
+  $("tripMeta").textContent = "Simulation only — not saved to trips";
+  if ($("btnDisconnect")) $("btnDisconnect").disabled = false;
+  if ($("btnSim")) $("btnSim").textContent = "Simulation running";
   setStatus("live", "Simulation (not a vehicle)");
   setSimBanner(true);
+  syncProbeButtons();
   renderFaults(data.faults || { stored: [], pending: [], permanent: [] });
   if (hint) hint.textContent = "Simulation only — values are synthetic. Connect a real scanner for accurate vehicle data.";
-  await publishHostStatus({ faults: data.faults, label: "Simulation (not a vehicle)" });
+  await publishHostStatus({
+    connected: true,
+    mode: "simulate",
+    faults: data.faults,
+    label: "Simulation (not a vehicle)",
+  });
+
   stopPolling();
   state.pollTimer = setInterval(async () => {
+    if (state.mode !== "simulate") return;
     try {
       const r = await api("/api/simulate/reading");
+      if (r.trip_id && !state.tripId) state.tripId = r.trip_id;
       updateReading(r.reading);
       renderFaults(r.faults || { stored: [], pending: [], permanent: [] });
+      setStatus("live", "Simulation (not a vehicle)");
     } catch (e) {
-      setStatus("err", e.message);
+      const msg = String(e.message || e);
+      // Auto-recover if a serverless instance lost in-memory sim state
+      if (/Simulation not started/i.test(msg)) {
+        try {
+          const again = await api("/api/simulate/start", { method: "POST", body: "{}" });
+          state.tripId = again.trip_id || state.tripId;
+          return;
+        } catch (_) {}
+      }
+      setStatus("err", msg);
     }
   }, 400);
 }
@@ -689,11 +1015,13 @@ async function connectSerial() {
     body: JSON.stringify({ port, baud }),
   });
   state.mode = "serial";
+  applyUiMode("vehicle", { silent: true });
   state.tripId = data.trip_id;
   state.supported = new Set(data.supported || []);
   $("tripMeta").textContent = `Active trip #${state.tripId} (serial)`;
   $("btnDisconnect").disabled = false;
   setStatus("live", `Serial ${port}`);
+  syncProbeButtons();
   renderFaults(data.faults || {});
   if (data.latest) updateReading(data.latest);
   if (hint) hint.textContent = "Serial connected. TV on the same Wi‑Fi can open the TV link.";
@@ -954,9 +1282,11 @@ async function connectBle() {
 
   await startTrip("ble");
   state.mode = "ble";
+  applyUiMode("vehicle", { silent: true });
   setSimBanner(false);
   $("btnDisconnect").disabled = false;
   setStatus("live", device.name || "BLE OBD");
+  syncProbeButtons();
   if (hint) {
     hint.textContent = supportedKeys.size
       ? `Connected. ECU reports ${supportedKeys.size} readable PID(s). Cards appear only after a valid sample.`
@@ -1024,20 +1354,54 @@ function filterSensors(q) {
   });
 }
 
+function applyUiMode(mode, { silent = false } = {}) {
+  const next = mode === "simulate" ? "simulate" : "vehicle";
+  state.uiMode = next;
+  document.body.dataset.uiMode = next;
+
+  const vehicleBtn = $("modeVehicle");
+  const simBtn = $("modeSim");
+  vehicleBtn?.classList.toggle("active", next === "vehicle");
+  simBtn?.classList.toggle("active", next === "simulate");
+  vehicleBtn?.setAttribute("aria-pressed", next === "vehicle" ? "true" : "false");
+  simBtn?.setAttribute("aria-pressed", next === "simulate" ? "true" : "false");
+
+  $("modePanelVehicle")?.classList.toggle("hidden", next !== "vehicle");
+  $("modePanelSim")?.classList.toggle("hidden", next !== "simulate");
+
+  if (silent) return;
+
+  // Leaving simulation UI stops the fake session so Connection is clean
+  if (next === "vehicle" && state.mode === "simulate") {
+    disconnectAll().catch(console.error);
+  }
+}
+
+async function openSerialControls() {
+  applyUiMode("vehicle", { silent: true });
+  $("serialBar")?.classList.remove("hidden");
+  $("panel-connect")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  try { await loadPorts(); } catch (e) { alert(e.message); }
+}
+
 /* ---------------- Wire UI ---------------- */
+$("modeVehicle")?.addEventListener("click", () => applyUiMode("vehicle"));
+$("modeSim")?.addEventListener("click", () => applyUiMode("simulate"));
 $("btnGuideGo")?.addEventListener("click", () => {
   $("bleGuide").close();
   connectBle().catch((e) => { setStatus("err", e.message); alert(e.message); });
 });
 $("btnGuideCancel")?.addEventListener("click", () => $("bleGuide").close());
 $("btnSim")?.addEventListener("click", () => startSim().catch((e) => { setStatus("err", e.message); alert(e.message); }));
-$("btnBle")?.addEventListener("click", openBleGuide);
-$("btnSerial")?.addEventListener("click", async () => {
-  $("serialBar").classList.toggle("hidden");
-  try { await loadPorts(); } catch (e) { alert(e.message); }
+$("btnBle")?.addEventListener("click", () => {
+  applyUiMode("vehicle", { silent: true });
+  openBleGuide();
 });
+$("btnSerialHero")?.addEventListener("click", () => openSerialControls().catch(console.error));
+$("btnSerial")?.addEventListener("click", () => openSerialControls().catch(console.error));
 $("btnSerialGo")?.addEventListener("click", () => connectSerial().catch((e) => { setStatus("err", e.message); alert(e.message); }));
 $("btnDisconnect")?.addEventListener("click", () => disconnectAll().catch(console.error));
+$("btnPdf")?.addEventListener("click", () => downloadPdfReport().catch(console.error));
 $("btnRefreshTrips")?.addEventListener("click", () => refreshTrips().catch(console.error));
 $("btnTvMode")?.addEventListener("click", () => setTvMode(!document.body.classList.contains("tv-mode")));
 $("btnCopyTv")?.addEventListener("click", async () => {
@@ -1079,12 +1443,28 @@ document.querySelectorAll(".nav-item[data-panel]").forEach((btn) => {
 });
 
 (async function init() {
-  if (state.isTv) document.body.classList.add("tv-mode");
+  // Normalize messy TV URLs (trailing spaces / tv=true) to a clean ?tv=1
+  if (state.isTv) {
+    document.body.classList.add("tv-mode");
+    const clean = `${location.pathname}?tv=1`;
+    if (`${location.pathname}${location.search}` !== clean) {
+      history.replaceState({}, "", clean);
+    }
+    $("tvBanner")?.classList.remove("hidden");
+  } else {
+    applyUiMode("vehicle", { silent: true });
+  }
   tickClock();
   setInterval(tickClock, 1000);
   const meta = await api("/api/meta");
   state.catalog = meta.cards || [];
-  clearLiveDisplay();
+  if (!state.isTv) clearLiveDisplay();
+  else {
+    // Keep catalog only; do not wipe mid-mirror
+    state.cards = [];
+    state.history = {};
+    state.liveKeys = new Set();
+  }
   await setupCastBox(meta);
   window.addEventListener("resize", () => {
     drawMainChart();
@@ -1092,9 +1472,15 @@ document.querySelectorAll(".nav-item[data-panel]").forEach((btn) => {
   });
   if (state.isTv) {
     setStatus(null, "TV mirror");
+    if ($("pageSub")) $("pageSub").textContent = "TV mirror · live OBD feed";
     startTvMirror();
   } else {
     await refreshTrips();
+    // Ensure the displayed TV link is exactly origin/?tv=1
+    if ($("castUrl")) $("castUrl").textContent = buildLiveTvUrl(meta);
+    if ($("btnOpenTv")) $("btnOpenTv").href = buildLiveTvUrl(meta);
+    renderTvQr(buildLiveTvUrl(meta));
+    state.tvUrl = buildLiveTvUrl(meta);
   }
 })().catch((e) => {
   setStatus("err", "Server not reachable");
