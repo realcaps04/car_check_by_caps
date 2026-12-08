@@ -326,20 +326,20 @@ def build_report_pdf(payload: dict[str, Any]) -> bytes:
         for i, (key, val, info) in enumerate(sensors):
             if pdf.get_y() > 260:
                 pdf.add_page()
-            zebra = i % 2 == 0
-            pdf.set_fill_color(248, 250, 252) if zebra else pdf.set_fill_color(255, 255, 255)
-            name = f"{info.get('name', key)} ({info.get('unit', '')})".strip()
+            if i % 2 == 0:
+                pdf.set_fill_color(248, 250, 252)
+            else:
+                pdf.set_fill_color(255, 255, 255)
             note = _range_note(key, val)
-            # Measure note height
+            pdf.set_x(16)
             pdf.set_font("Helvetica", "", 8)
-            # Use fixed row height with truncated note for simplicity/accuracy
             pdf.set_text_color(15, 23, 42)
             pdf.cell(52, 8, _pdf_text(str(info.get("name", key))[:28]), fill=True)
             pdf.set_text_color(100, 116, 139)
             pdf.cell(16, 8, _pdf_text(str(info.get("pid", "-"))), fill=True, align="C")
             pdf.set_text_color(30, 64, 175)
             pdf.set_font("Helvetica", "B", 9)
-            unit = _pdf_text(str(info.get("unit", "")).replace(" deg", " deg"))
+            unit = _pdf_text(info.get("unit", ""))
             pdf.cell(28, 8, _pdf_text(f"{_fmt(key, val)} {unit}".strip()), fill=True, align="R")
             pdf.set_font("Helvetica", "", 7)
             pdf.set_text_color(71, 85, 105)

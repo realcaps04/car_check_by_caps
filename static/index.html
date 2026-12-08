@@ -34,7 +34,7 @@
 
   <div class="shell">
     <header class="topbar">
-      <div class="brand-block">
+      <div class="brand-block" id="brandHome" role="link" tabindex="0" title="Go to dashboard home" style="cursor:pointer">
         <span class="logo" aria-hidden="true" title="Car Check">
           <svg class="logo-mark" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
             <defs>
@@ -85,8 +85,8 @@
     </section>
 
     <section class="sim-banner hidden" id="simBanner">
-      <strong>Simulated data</strong>
-      <span>Not from a vehicle. Switch the mode toggle to Connection for a real scanner.</span>
+      <strong>Simulated preview</strong>
+      <span>UI is live with demo data. Toggle to OBD scanner and connect when you want real vehicle readings.</span>
     </section>
 
     <main class="main">
@@ -100,19 +100,33 @@
           <div class="hero-date" id="clockDate">—</div>
           <p class="hero-trip" id="tripMeta">No active trip</p>
           <div class="hero-actions host-only">
-            <div class="mode-switch" role="group" aria-label="Session mode">
-              <button type="button" class="mode-switch-btn active" id="modeVehicle" data-ui-mode="vehicle" aria-pressed="true">Connection</button>
-              <button type="button" class="mode-switch-btn" id="modeSim" data-ui-mode="simulate" aria-pressed="false">Simulation</button>
+            <div class="mode-block">
+              <div class="mode-toggle-wrap">
+                <span class="mode-toggle-label" id="modeLabelVehicle">OBD scanner</span>
+                <button
+                  type="button"
+                  class="mode-toggle"
+                  id="modeToggle"
+                  role="switch"
+                  aria-checked="true"
+                  aria-label="Switch between OBD scanner and Simulation"
+                  title="Toggle OBD scanner / Simulation"
+                >
+                  <span class="mode-toggle-knob" aria-hidden="true"></span>
+                </button>
+                <span class="mode-toggle-label active" id="modeLabelSim">Simulation</span>
+              </div>
+              <p class="mode-toggle-hint" id="modeToggleHint">Live preview running — switch to OBD scanner when you are ready</p>
             </div>
-            <div class="mode-panel" id="modePanelVehicle">
-              <button type="button" class="btn primary" id="btnBle">Connect scanner</button>
+            <div class="mode-panel hidden" id="modePanelVehicle">
+              <button type="button" class="btn primary" id="btnBle">Connect OBD scanner</button>
               <button type="button" class="btn ghost" id="btnSerialHero">Serial / COM</button>
             </div>
-            <div class="mode-panel hidden" id="modePanelSim">
+            <div class="mode-panel" id="modePanelSim">
               <button type="button" class="btn primary" id="btnSim">Start simulation</button>
-              <span class="mode-panel-note">Demo data only — not saved to trips</span>
+              <span class="mode-panel-note">Demo preview — connect OBD anytime for real data</span>
             </div>
-            <button type="button" class="btn accent" id="btnPdf" disabled title="Available after a scan has readings or codes">Download PDF report</button>
+            <button type="button" class="btn accent hero-pdf" id="btnPdf" disabled title="Available after a scan has readings or codes">Download PDF report</button>
           </div>
         </article>
 
@@ -272,6 +286,16 @@
     <div class="guide-actions">
       <button type="button" class="btn ghost" id="btnGuideCancel">Cancel</button>
       <button type="button" class="btn primary" id="btnGuideGo">Continue</button>
+    </div>
+  </dialog>
+
+  <dialog id="pdfBusyDialog" class="guide pdf-busy-dialog">
+    <h2 id="pdfBusyTitle">Preparing PDF report</h2>
+    <p class="hint" id="pdfBusyMessage">Please wait — do not refresh or leave this page until the download finishes.</p>
+    <div class="pdf-busy-spinner" id="pdfBusySpinner" aria-hidden="true"></div>
+    <div class="guide-actions">
+      <button type="button" class="btn ghost hidden" id="btnPdfBusyClose">Close</button>
+      <button type="button" class="btn primary hidden" id="btnPdfBusyDownload">Download report</button>
     </div>
   </dialog>
 

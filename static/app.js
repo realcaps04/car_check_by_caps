@@ -40,7 +40,11 @@ const state = {
   lastReading: null,
   reportSnapshot: null, // kept after disconnect so PDF can still be downloaded
   probeBusy: false,
-  uiMode: "vehicle", // "vehicle" | "simulate" — toggle before connecting
+  uiMode: "simulate", // "vehicle" | "simulate" — UI panels; sim can keep running under vehicle UI
+  pdfBusy: false, // generating on server
+  pdfPending: false, // ready blob waiting for user download / dismiss
+  pdfObjectUrl: null,
+  pdfFileName: "",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -672,15 +676,105 @@ function updatePdfButton() {
       ((snap.reading && Object.keys(snap.reading).some((k) => VALUE_RANGES[k])) ||
         Object.values(snap.faults || {}).some((list) => list?.length))
   );
-  btn.disabled = state.isTv || !hasData;
+  btn.disabled = state.isTv || !hasData || state.pdfBusy || state.pdfPending;
+  if (state.pdfBusy) btn.textContent = "Preparing PDF…";
+  else if (state.pdfPending) btn.textContent = "Report ready…";
+  else btn.textContent = "Download PDF report";
+}
+
+function pdfLockActive() {
+  return state.pdfBusy || state.pdfPending;
+}
+
+function clearPdfObjectUrl() {
+  if (state.pdfObjectUrl) {
+    try { URL.revokeObjectURL(state.pdfObjectUrl); } catch (_) {}
+  }
+  state.pdfObjectUrl = null;
+  state.pdfFileName = "";
+}
+
+function setPdfBusyDialog({ title, message, spinning, showDownload, showClose }) {
+  const dlg = $("pdfBusyDialog");
+  if (!dlg) return;
+  if ($("pdfBusyTitle")) $("pdfBusyTitle").textContent = title;
+  if ($("pdfBusyMessage")) $("pdfBusyMessage").textContent = message;
+  $("pdfBusySpinner")?.classList.toggle("hidden", !spinning);
+  $("btnPdfBusyDownload")?.classList.toggle("hidden", !showDownload);
+  $("btnPdfBusyClose")?.classList.toggle("hidden", !showClose);
+  if (!dlg.open && dlg.showModal) dlg.showModal();
+}
+
+function closePdfBusyDialog() {
+  const dlg = $("pdfBusyDialog");
+  if (dlg?.open) dlg.close();
+  state.pdfBusy = false;
+  state.pdfPending = false;
+  clearPdfObjectUrl();
+  updatePdfButton();
+}
+
+function triggerPendingPdfDownload() {
+  if (!state.pdfObjectUrl) return false;
+  const a = document.createElement("a");
+  a.href = state.pdfObjectUrl;
+  a.download = state.pdfFileName || `car-check-report-${Date.now()}.pdf`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  return true;
+}
+
+function finishPdfPendingAfterDownload() {
+  // Keep lock briefly so a refresh mid-save is still warned, then release
+  state.pdfBusy = false;
+  state.pdfPending = false;
+  setPdfBusyDialog({
+    title: "Download started",
+    message: "Your PDF report download has started. You can safely stay on this page.",
+    spinning: false,
+    showDownload: false,
+    showClose: true,
+  });
+  clearPdfObjectUrl();
+  updatePdfButton();
 }
 
 async function downloadPdfReport() {
-  const btn = $("btnPdf");
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = "Preparing PDF…";
+  if (state.pdfBusy) {
+    setPdfBusyDialog({
+      title: "Report still generating",
+      message: "Please wait — do not refresh. The PDF is still being prepared.",
+      spinning: true,
+      showDownload: false,
+      showClose: false,
+    });
+    return;
   }
+  if (state.pdfPending && state.pdfObjectUrl) {
+    setPdfBusyDialog({
+      title: "Report ready to download",
+      message: "Your PDF is ready. Click Download report. Do not refresh until it finishes.",
+      spinning: false,
+      showDownload: true,
+      showClose: true,
+    });
+    return;
+  }
+
+  const btn = $("btnPdf");
+  state.pdfBusy = true;
+  state.pdfPending = false;
+  clearPdfObjectUrl();
+  updatePdfButton();
+  setPdfBusyDialog({
+    title: "Preparing PDF report",
+    message: "Please wait — do not refresh or leave this page until the download finishes.",
+    spinning: true,
+    showDownload: false,
+    showClose: false,
+  });
+
   try {
     const snap = state.reportSnapshot || {};
     const faults = snap.faults?.stored || snap.faults?.pending || snap.faults?.permanent
@@ -691,7 +785,6 @@ async function downloadPdfReport() {
     );
     const source = snap.source || state.lastReading?.source || state.mode || "ble";
     const reading = { ...(snap.reading || state.lastReading || {}) };
-    // Strip non-sensor noise; server also re-validates every numeric field
     const payload = {
       car_label: $("carLabel")?.value.trim() || snap.car_label || "My car",
       source,
@@ -710,18 +803,27 @@ async function downloadPdfReport() {
     });
     if (!res.ok) throw new Error(await res.text());
     const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `car-check-report-${Date.now()}.pdf`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    state.pdfBusy = false;
+    state.pdfPending = true;
+    state.pdfObjectUrl = URL.createObjectURL(blob);
+    state.pdfFileName = `car-check-report-${Date.now()}.pdf`;
+    updatePdfButton();
+    setPdfBusyDialog({
+      title: "Report ready to download",
+      message: "PDF is ready. Click Download report. Do not refresh the page until the file is saved.",
+      spinning: false,
+      showDownload: true,
+      showClose: true,
+    });
   } catch (e) {
+    state.pdfBusy = false;
+    state.pdfPending = false;
+    clearPdfObjectUrl();
+    closePdfBusyDialog();
+    updatePdfButton();
     alert(e.message || "Could not build PDF report");
   } finally {
-    if (btn) {
+    if (btn && !state.pdfBusy && !state.pdfPending) {
       btn.textContent = "Download PDF report";
       updatePdfButton();
     }
@@ -782,7 +884,8 @@ function stopPolling() {
   }
 }
 
-async function disconnectAll() {
+async function disconnectAll({ resumeSim = false } = {}) {
+  const wasReal = state.mode === "ble" || state.mode === "serial";
   stopPolling();
   if (state.tripId) {
     try { await api(`/api/trips/${state.tripId}/end`, { method: "POST" }); } catch (_) {}
@@ -805,6 +908,13 @@ async function disconnectAll() {
   clearLiveDisplay();
   await publishHostStatus({ connected: false, label: "Disconnected", reading: null });
   await refreshTrips();
+  // After leaving a real scanner, bring the live preview back
+  if ((resumeSim || wasReal) && !state.isTv) {
+    await startSim({ forceRestart: true });
+    applyUiMode("simulate", { silent: true });
+  } else {
+    syncModeToggle();
+  }
 }
 
 function setTvMode(on) {
@@ -935,11 +1045,21 @@ function tickClock() {
 }
 
 /* ---------------- Simulation ---------------- */
-async function startSim() {
+async function startSim({ preserveUi = false, forceRestart = false } = {}) {
+  // Already previewing — do not wipe charts/KPIs just because the toggle moved
+  if (state.mode === "simulate" && state.pollTimer && !forceRestart) {
+    if (!preserveUi) applyUiMode("simulate", { silent: true });
+    else syncModeToggle();
+    if ($("btnSim")) $("btnSim").textContent = "Simulation running";
+    setSimBanner(true);
+    setStatus("live", "Simulation (not a vehicle)");
+    syncProbeButtons();
+    return;
+  }
+
   stopPolling();
-  // Soft reset UI without fighting a stop/start race on the server
   if (state.mode && state.mode !== "simulate") {
-    await disconnectAll();
+    await disconnectAll({ resumeSim: false });
   } else if (state.mode === "simulate") {
     try { await api("/api/simulate/stop", { method: "POST", body: "{}" }); } catch (_) {}
     stopPolling();
@@ -947,12 +1067,12 @@ async function startSim() {
 
   const data = await api("/api/simulate/start", { method: "POST", body: "{}" });
   state.mode = "simulate";
-  state.tripId = data.trip_id;
   state.supported = new Set();
   state.liveKeys = new Set();
   state.history = {};
   state.tripId = null;
-  applyUiMode("simulate", { silent: true });
+  if (!preserveUi) applyUiMode("simulate", { silent: true });
+  else syncModeToggle();
   $("tripMeta").textContent = "Simulation only — not saved to trips";
   if ($("btnDisconnect")) $("btnDisconnect").disabled = false;
   if ($("btnSim")) $("btnSim").textContent = "Simulation running";
@@ -1016,6 +1136,7 @@ async function connectSerial() {
   });
   state.mode = "serial";
   applyUiMode("vehicle", { silent: true });
+  syncModeToggle();
   state.tripId = data.trip_id;
   state.supported = new Set(data.supported || []);
   $("tripMeta").textContent = `Active trip #${state.tripId} (serial)`;
@@ -1283,6 +1404,7 @@ async function connectBle() {
   await startTrip("ble");
   state.mode = "ble";
   applyUiMode("vehicle", { silent: true });
+  syncModeToggle();
   setSimBanner(false);
   $("btnDisconnect").disabled = false;
   setStatus("live", device.name || "BLE OBD");
@@ -1354,27 +1476,56 @@ function filterSensors(q) {
   });
 }
 
+function syncModeToggle() {
+  // Single source of truth: state.uiMode → knob, labels, panels, hint
+  const simOn = state.uiMode === "simulate";
+  const toggle = $("modeToggle");
+  if (toggle) {
+    toggle.setAttribute("aria-checked", simOn ? "true" : "false");
+    toggle.dataset.mode = state.uiMode;
+    toggle.title = simOn
+      ? "Simulation selected — click to show OBD scanner connect"
+      : "OBD scanner selected — click to show Simulation";
+  }
+  $("modeLabelVehicle")?.classList.toggle("active", !simOn);
+  $("modeLabelSim")?.classList.toggle("active", simOn);
+  $("modePanelVehicle")?.classList.toggle("hidden", simOn);
+  $("modePanelSim")?.classList.toggle("hidden", !simOn);
+
+  const hintEl = $("modeToggleHint");
+  if (!hintEl) return;
+  if (simOn) {
+    hintEl.textContent = state.mode === "simulate"
+      ? "Live preview running — switch to OBD scanner when you are ready"
+      : "Demo mode — tap Start simulation for a live preview";
+  } else if (state.mode === "ble" || state.mode === "serial") {
+    hintEl.textContent = "Live vehicle data from your OBD scanner";
+  } else if (state.mode === "simulate") {
+    hintEl.textContent = "Preview still simulated — Connect OBD scanner for real data";
+  } else {
+    hintEl.textContent = "Connect Bluetooth or Serial for real vehicle data";
+  }
+}
+
 function applyUiMode(mode, { silent = false } = {}) {
   const next = mode === "simulate" ? "simulate" : "vehicle";
   state.uiMode = next;
   document.body.dataset.uiMode = next;
+  syncModeToggle();
 
-  const vehicleBtn = $("modeVehicle");
-  const simBtn = $("modeSim");
-  vehicleBtn?.classList.toggle("active", next === "vehicle");
-  simBtn?.classList.toggle("active", next === "simulate");
-  vehicleBtn?.setAttribute("aria-pressed", next === "vehicle" ? "true" : "false");
-  simBtn?.setAttribute("aria-pressed", next === "simulate" ? "true" : "false");
-
-  $("modePanelVehicle")?.classList.toggle("hidden", next !== "vehicle");
-  $("modePanelSim")?.classList.toggle("hidden", next !== "simulate");
-
+  // Switching the toggle only changes which actions are shown.
+  // Simulation keeps running until a real OBD session starts.
   if (silent) return;
 
-  // Leaving simulation UI stops the fake session so Connection is clean
-  if (next === "vehicle" && state.mode === "simulate") {
-    disconnectAll().catch(console.error);
+  if (next === "simulate") {
+    if (state.mode !== "ble" && state.mode !== "serial") {
+      startSim({ preserveUi: true }).catch(console.error);
+    }
   }
+}
+
+function flipUiMode() {
+  applyUiMode(state.uiMode === "simulate" ? "vehicle" : "simulate");
 }
 
 async function openSerialControls() {
@@ -1385,14 +1536,30 @@ async function openSerialControls() {
 }
 
 /* ---------------- Wire UI ---------------- */
-$("modeVehicle")?.addEventListener("click", () => applyUiMode("vehicle"));
-$("modeSim")?.addEventListener("click", () => applyUiMode("simulate"));
+$("modeToggle")?.addEventListener("click", (e) => {
+  e.preventDefault();
+  flipUiMode();
+});
+$("modeToggle")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    flipUiMode();
+  }
+});
+$("modeLabelVehicle")?.addEventListener("click", () => applyUiMode("vehicle"));
+$("modeLabelSim")?.addEventListener("click", () => applyUiMode("simulate"));
 $("btnGuideGo")?.addEventListener("click", () => {
   $("bleGuide").close();
   connectBle().catch((e) => { setStatus("err", e.message); alert(e.message); });
 });
 $("btnGuideCancel")?.addEventListener("click", () => $("bleGuide").close());
-$("btnSim")?.addEventListener("click", () => startSim().catch((e) => { setStatus("err", e.message); alert(e.message); }));
+$("btnSim")?.addEventListener("click", () => {
+  applyUiMode("simulate", { silent: true });
+  startSim({ forceRestart: state.mode === "simulate" }).catch((e) => {
+    setStatus("err", e.message);
+    alert(e.message);
+  });
+});
 $("btnBle")?.addEventListener("click", () => {
   applyUiMode("vehicle", { silent: true });
   openBleGuide();
@@ -1400,8 +1567,49 @@ $("btnBle")?.addEventListener("click", () => {
 $("btnSerialHero")?.addEventListener("click", () => openSerialControls().catch(console.error));
 $("btnSerial")?.addEventListener("click", () => openSerialControls().catch(console.error));
 $("btnSerialGo")?.addEventListener("click", () => connectSerial().catch((e) => { setStatus("err", e.message); alert(e.message); }));
-$("btnDisconnect")?.addEventListener("click", () => disconnectAll().catch(console.error));
+$("btnDisconnect")?.addEventListener("click", () => {
+  // Leaving real OBD resumes the live preview; stopping simulation stays off
+  const resumeSim = state.mode === "ble" || state.mode === "serial";
+  disconnectAll({ resumeSim }).catch(console.error);
+});
 $("btnPdf")?.addEventListener("click", () => downloadPdfReport().catch(console.error));
+$("btnPdfBusyDownload")?.addEventListener("click", () => {
+  if (triggerPendingPdfDownload()) finishPdfPendingAfterDownload();
+});
+$("btnPdfBusyClose")?.addEventListener("click", () => {
+  if (state.pdfBusy) return; // cannot dismiss while generating
+  closePdfBusyDialog();
+});
+$("pdfBusyDialog")?.addEventListener("cancel", (e) => {
+  // Block Esc while generating; allow dismiss only when pending/ready
+  if (state.pdfBusy) e.preventDefault();
+});
+
+window.addEventListener("beforeunload", (e) => {
+  if (!pdfLockActive()) return;
+  e.preventDefault();
+  e.returnValue = "PDF report is still generating or waiting to download. Leave this page?";
+  return e.returnValue;
+});
+
+window.addEventListener("keydown", (e) => {
+  if (!pdfLockActive()) return;
+  const key = e.key;
+  const refreshCombo =
+    key === "F5" ||
+    ((e.ctrlKey || e.metaKey) && (key === "r" || key === "R"));
+  if (!refreshCombo) return;
+  e.preventDefault();
+  setPdfBusyDialog({
+    title: state.pdfBusy ? "Report still generating" : "Report download pending",
+    message: state.pdfBusy
+      ? "Please wait — do not refresh while the PDF is being prepared."
+      : "Download or close the report popup before refreshing the page.",
+    spinning: state.pdfBusy,
+    showDownload: state.pdfPending && !!state.pdfObjectUrl,
+    showClose: !state.pdfBusy,
+  });
+});
 $("btnRefreshTrips")?.addEventListener("click", () => refreshTrips().catch(console.error));
 $("btnTvMode")?.addEventListener("click", () => setTvMode(!document.body.classList.contains("tv-mode")));
 $("btnCopyTv")?.addEventListener("click", async () => {
@@ -1432,6 +1640,37 @@ $("tripSearch")?.addEventListener("input", (e) => {
   });
 });
 
+function showHomePage({ smooth = false } = {}) {
+  // Always land on the main dashboard (not connect/trips mid-page)
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
+  document.querySelector('.nav-item[data-panel="dash"]')?.classList.add("active");
+  if ($("pageSub") && !state.isTv) {
+    $("pageSub").textContent = "Live OBD-II diagnostics";
+  }
+  const dash = $("panel-dash");
+  if (dash) {
+    dash.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "start" });
+  } else {
+    window.scrollTo({ top: 0, left: 0, behavior: smooth ? "smooth" : "auto" });
+  }
+}
+
+function normalizeHomeUrl() {
+  if (state.isTv) {
+    const clean = `${location.pathname || "/"}?tv=1`;
+    if (`${location.pathname}${location.search}` !== clean) {
+      history.replaceState({}, "", clean);
+    }
+    return;
+  }
+  // Host home: clean path, no leftover ?tv / hash / junk query
+  const path = location.pathname || "/";
+  const home = path === "/static/index.html" || path === "/index.html" ? "/" : path;
+  if (location.search || location.hash || home !== path) {
+    history.replaceState({}, "", home);
+  }
+}
+
 document.querySelectorAll(".nav-item[data-panel]").forEach((btn) => {
   btn.addEventListener("click", () => {
     document.querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
@@ -1442,24 +1681,41 @@ document.querySelectorAll(".nav-item[data-panel]").forEach((btn) => {
   });
 });
 
+$("brandHome")?.addEventListener("click", () => {
+  if (state.isTv) {
+    setTvMode(false);
+    return;
+  }
+  showHomePage({ smooth: true });
+});
+$("brandHome")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    $("brandHome").click();
+  }
+});
+
 (async function init() {
+  try {
+    if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+  } catch (_) {}
+
   // Normalize messy TV URLs (trailing spaces / tv=true) to a clean ?tv=1
   if (state.isTv) {
     document.body.classList.add("tv-mode");
-    const clean = `${location.pathname}?tv=1`;
-    if (`${location.pathname}${location.search}` !== clean) {
-      history.replaceState({}, "", clean);
-    }
+    normalizeHomeUrl();
     $("tvBanner")?.classList.remove("hidden");
   } else {
-    applyUiMode("vehicle", { silent: true });
+    normalizeHomeUrl();
+    applyUiMode("simulate", { silent: true });
+    showHomePage({ smooth: false });
   }
   tickClock();
   setInterval(tickClock, 1000);
   const meta = await api("/api/meta");
   state.catalog = meta.cards || [];
-  if (!state.isTv) clearLiveDisplay();
-  else {
+  renderCardsMeta(state.catalog);
+  if (state.isTv) {
     // Keep catalog only; do not wipe mid-mirror
     state.cards = [];
     state.history = {};
@@ -1481,8 +1737,13 @@ document.querySelectorAll(".nav-item[data-panel]").forEach((btn) => {
     if ($("btnOpenTv")) $("btnOpenTv").href = buildLiveTvUrl(meta);
     renderTvQr(buildLiveTvUrl(meta));
     state.tvUrl = buildLiveTvUrl(meta);
+    // Beautiful live UI first — simulation runs until user connects real OBD
+    await startSim();
+    applyUiMode("simulate", { silent: true });
+    showHomePage({ smooth: false });
   }
 })().catch((e) => {
   setStatus("err", "Server not reachable");
   if (hint) hint.textContent = e.message;
+  if (!state.isTv) showHomePage({ smooth: false });
 });

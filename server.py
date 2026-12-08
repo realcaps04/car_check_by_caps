@@ -406,13 +406,26 @@ def _serial_loop(port: str, baud: int) -> None:
             _serial_port = None
 
 
-@app.get("/")
-def index():
+def _home_index() -> FileResponse:
     # Local: serve the SPA. On Vercel, `public/index.html` is served by the CDN.
     index_path = ROOT / "public" / "index.html"
     if not index_path.exists():
         index_path = ROOT / "static" / "index.html"
     return FileResponse(str(index_path))
+
+
+@app.get("/")
+def index():
+    """Main dashboard home page."""
+    return _home_index()
+
+
+@app.get("/index.html")
+@app.get("/home")
+@app.get("/dashboard")
+def index_aliases():
+    """Aliases that always load the main home dashboard."""
+    return _home_index()
 
 
 @app.get("/favicon.ico")

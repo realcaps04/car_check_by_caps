@@ -294,62 +294,126 @@ body.tv-mode .tv-banner:not(.hidden) { display: flex; }
 .hero-trip { margin: 12px 0 0; color: var(--muted-2); font-size: 0.82rem; }
 .hero-actions {
   display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  margin-top: 18px;
-  align-items: center;
-}
-.mode-switch {
-  display: inline-flex;
-  flex-wrap: nowrap;
+  flex-direction: column;
   align-items: stretch;
-  padding: 3px;
-  border-radius: 12px;
-  background: #0b0b0b;
-  border: 1px solid var(--line);
-  flex: 0 0 auto;
-  max-width: 100%;
+  gap: 12px;
+  margin-top: 16px;
+  width: 100%;
+  min-width: 0;
 }
-.mode-switch-btn {
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  border-radius: 9px;
-  padding: 9px 14px;
-  font: inherit;
-  font-size: 0.84rem;
+.mode-block {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+.mode-toggle-wrap {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 12px;
+  width: 100%;
+  min-height: 32px;
+  line-height: 1;
+}
+.mode-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  font-size: 0.82rem;
   font-weight: 600;
-  cursor: pointer;
+  color: var(--muted);
   white-space: nowrap;
-  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+  transition: color 0.15s ease;
+  user-select: none;
+  cursor: pointer;
+  line-height: 1;
 }
-.mode-switch-btn:hover { color: var(--text); }
-.mode-switch-btn.active {
+.mode-toggle-label.active {
+  color: var(--blue-bright);
+}
+.mode-toggle {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 52px;
+  height: 30px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: #1e293b;
+  cursor: pointer;
+  flex: 0 0 auto;
+  padding: 0;
+  margin: 0;
+  vertical-align: middle;
+  transition: background 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+/* Knob left = OBD scanner (aria-checked false) */
+.mode-toggle[aria-checked="false"],
+.mode-toggle[data-mode="vehicle"] {
   background: var(--blue);
-  color: #fff;
+  border-color: transparent;
   box-shadow: 0 0 16px var(--blue-glow);
 }
-.mode-panel {
-  display: inline-flex;
-  flex-wrap: nowrap;
-  align-items: center;
-  gap: 8px;
-  flex: 0 1 auto;
+/* Knob right = Simulation (aria-checked true) */
+.mode-toggle[aria-checked="true"],
+.mode-toggle[data-mode="simulate"] {
+  background: #334155;
+  border-color: rgba(148, 163, 184, 0.35);
+  box-shadow: none;
+}
+.mode-toggle-knob {
+  position: absolute;
+  top: 50%;
+  left: 4px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  transform: translateY(-50%);
+  transition: left 0.2s ease;
+  pointer-events: none;
+}
+.mode-toggle[aria-checked="true"] .mode-toggle-knob,
+.mode-toggle[data-mode="simulate"] .mode-toggle-knob {
+  left: 26px;
+}
+.mode-toggle-hint {
+  margin: 0;
+  padding: 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+  line-height: 1.35;
   max-width: 100%;
 }
+.mode-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
 .mode-panel.hidden { display: none !important; }
-.mode-panel .btn { white-space: nowrap; flex: 0 0 auto; }
+.mode-panel .btn {
+  white-space: nowrap;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
 .mode-panel-note {
   color: var(--muted);
   font-size: 0.78rem;
-  white-space: nowrap;
+  line-height: 1.35;
+  width: 100%;
 }
-@media (max-width: 700px) {
-  .mode-panel-note { display: none; }
-  .mode-switch { width: 100%; }
-  .mode-switch-btn { flex: 1; text-align: center; }
-  .mode-panel { width: 100%; }
-  .mode-panel .btn.primary { flex: 1; }
+.hero-actions .hero-pdf {
+  width: 100%;
+  justify-content: center;
 }
 .btn.accent:disabled { opacity: 0.4; }
 a.trip-pdf {
@@ -709,6 +773,20 @@ th {
 .guide ol { margin: 0; padding-left: 1.2rem; line-height: 1.55; color: var(--muted); }
 .guide ol strong { color: var(--text); }
 .guide-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+.pdf-busy-dialog { text-align: left; }
+.pdf-busy-spinner {
+  width: 36px;
+  height: 36px;
+  margin: 16px auto 4px;
+  border-radius: 50%;
+  border: 3px solid rgba(255, 255, 255, 0.12);
+  border-top-color: var(--blue-bright);
+  animation: pdf-spin 0.8s linear infinite;
+}
+.pdf-busy-spinner.hidden { display: none; }
+@keyframes pdf-spin {
+  to { transform: rotate(360deg); }
+}
 
 /* -------- TV mode -------- */
 body.tv-mode .host-only { display: none !important; }
