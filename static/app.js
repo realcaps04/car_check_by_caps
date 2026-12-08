@@ -1484,8 +1484,8 @@ function syncModeToggle() {
     toggle.setAttribute("aria-checked", simOn ? "true" : "false");
     toggle.dataset.mode = state.uiMode;
     toggle.title = simOn
-      ? "Simulation selected — click to show OBD scanner connect"
-      : "OBD scanner selected — click to show Simulation";
+      ? "Simulation selected — click for OBD scanner (stops demo data)"
+      : "OBD scanner selected — click to return to Simulation preview";
   }
   $("modeLabelVehicle")?.classList.toggle("active", !simOn);
   $("modeLabelSim")?.classList.toggle("active", simOn);
@@ -1496,30 +1496,62 @@ function syncModeToggle() {
   if (!hintEl) return;
   if (simOn) {
     hintEl.textContent = state.mode === "simulate"
-      ? "Live preview running — switch to OBD scanner when you are ready"
+      ? "Live preview running — switch to OBD scanner to use real vehicle data"
       : "Demo mode — tap Start simulation for a live preview";
   } else if (state.mode === "ble" || state.mode === "serial") {
     hintEl.textContent = "Live vehicle data from your OBD scanner";
-  } else if (state.mode === "simulate") {
-    hintEl.textContent = "Preview still simulated — Connect OBD scanner for real data";
   } else {
-    hintEl.textContent = "Connect Bluetooth or Serial for real vehicle data";
+    hintEl.textContent = "Demo data stopped — Connect OBD scanner for real readings";
   }
+}
+
+async function stopSimulationPreview() {
+  // Clear dummy/simulated readings when user chooses OBD scanner mode
+  stopPolling();
+  if (state.mode === "simulate") {
+    try { await api("/api/simulate/stop", { method: "POST", body: "{}" }); } catch (_) {}
+  }
+  if (state.mode === "simulate" || state.mode == null) {
+    state.mode = null;
+    state.tripId = null;
+    if ($("btnDisconnect")) $("btnDisconnect").disabled = true;
+    if ($("btnClearCodes")) $("btnClearCodes").disabled = true;
+    if ($("btnSim")) $("btnSim").textContent = "Start simulation";
+    setStatus(null, "Waiting for OBD scanner");
+    $("tripMeta").textContent = "No active trip";
+    clearLiveDisplay();
+    setSimBanner(false);
+    syncProbeButtons();
+    await publishHostStatus({
+      connected: false,
+      mode: null,
+      label: "Waiting for OBD scanner",
+      reading: null,
+    });
+  }
+  syncModeToggle();
 }
 
 function applyUiMode(mode, { silent = false } = {}) {
   const next = mode === "simulate" ? "simulate" : "vehicle";
+  const prev = state.uiMode;
   state.uiMode = next;
   document.body.dataset.uiMode = next;
   syncModeToggle();
 
-  // Switching the toggle only changes which actions are shown.
-  // Simulation keeps running until a real OBD session starts.
   if (silent) return;
 
   if (next === "simulate") {
+    // Resume beautiful live preview
     if (state.mode !== "ble" && state.mode !== "serial") {
       startSim({ preserveUi: true }).catch(console.error);
+    }
+  } else if (next === "vehicle" && prev !== "vehicle") {
+    // OBD mode: stop dummy data immediately until a real scanner connects
+    if (state.mode === "simulate") {
+      stopSimulationPreview().catch(console.error);
+    } else {
+      syncModeToggle();
     }
   }
 }
