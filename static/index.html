@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Car Check · Live OBD Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="bg-grid" aria-hidden="true"></div>
+  <header class="top">
+    <div class="brand">
+      <span class="mark"></span>
+      <div>
+        <h1>Car Check</h1>
+        <p class="tag">Live OBD-II · ELM327 · Dark TV ready</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button type="button" class="btn ghost" id="btnTvMode">TV mode</button>
+      <div class="status-pill" id="connStatus">
+        <span class="dot"></span>
+        <span id="connLabel">Disconnected</span>
+      </div>
+    </div>
+  </header>
+
+  <section class="tv-banner hidden" id="tvBanner">
+    <div>
+      <strong>TV view</strong>
+      <p>This screen only mirrors live data. Connect the scanner on a phone or laptop with Chrome, then leave this open on the TV.</p>
+    </div>
+    <div class="tv-wait" id="tvWait">Waiting for Bluetooth host…</div>
+  </section>
+
+  <section class="controls host-only" id="controls">
+    <div class="easy-steps" id="easySteps">
+      <div class="step"><span>1</span> Ignition ON · plug ELM327 · close other OBD apps</div>
+      <div class="step"><span>2</span> Tap Connect scanner (Chrome / Edge)</div>
+      <div class="step"><span>3</span> Open TV link on the same Wi‑Fi</div>
+    </div>
+    <div class="control-row">
+      <label class="field">
+        <span>Car</span>
+        <input id="carLabel" type="text" value="My car" placeholder="Make model year" />
+      </label>
+      <button type="button" class="btn primary big" id="btnBle">Connect scanner</button>
+      <button type="button" class="btn" id="btnSerial">Serial / COM</button>
+      <button type="button" class="btn accent" id="btnSim">Simulation</button>
+      <button type="button" class="btn ghost" id="btnDisconnect" disabled>Disconnect</button>
+    </div>
+    <p class="hint" id="hint">
+      One tap connects Bluetooth. Pick any name like OBD BLE / OBDII. Classic adapters: use Serial after pairing in Windows.
+    </p>
+    <div class="serial-bar hidden" id="serialBar">
+      <select id="portSelect"></select>
+      <select id="baudSelect">
+        <option value="38400">38400</option>
+        <option value="9600">9600</option>
+        <option value="115200">115200</option>
+      </select>
+      <button type="button" class="btn primary" id="btnSerialGo">Open port</button>
+    </div>
+
+    <div class="cast-box host-only" id="castBox">
+      <div class="cast-copy">
+        <h2>Watch on TV</h2>
+        <p>Same Wi‑Fi. Phone/laptop holds Bluetooth; TV only shows the live cards.</p>
+        <p class="cast-url" id="castUrl">Loading network…</p>
+        <div class="cast-actions">
+          <button type="button" class="btn accent" id="btnCopyTv">Copy TV link</button>
+          <a class="btn ghost" id="btnOpenTv" href="/?tv=1" target="_blank" rel="noopener">Open TV view</a>
+        </div>
+      </div>
+      <img id="castQr" class="cast-qr" alt="QR code for TV link" width="148" height="148" />
+    </div>
+  </section>
+
+  <section class="fault-panel" id="faultPanel">
+    <div class="fault-head">
+      <h2>Check engine</h2>
+      <span class="fault-badge" id="faultBadge">No codes</span>
+    </div>
+    <div class="fault-cols" id="faultCols">
+      <div><h3>Stored</h3><ul id="faultStored"><li class="muted">None</li></ul></div>
+      <div><h3>Pending</h3><ul id="faultPending"><li class="muted">None</li></ul></div>
+      <div><h3>Permanent</h3><ul id="faultPermanent"><li class="muted">None</li></ul></div>
+    </div>
+    <p class="hint host-only">Codes are clues only. Clearing them does not fix the issue. Never clears without confirm.</p>
+    <button type="button" class="btn danger ghost host-only" id="btnClearCodes" disabled>Clear codes…</button>
+  </section>
+
+  <section class="cards" id="cards"></section>
+
+  <section class="trips host-only">
+    <div class="fault-head">
+      <h2>Recent trips</h2>
+      <button type="button" class="btn ghost" id="btnRefreshTrips">Refresh</button>
+    </div>
+    <div class="trip-table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Started</th>
+            <th>Source</th>
+            <th>Car</th>
+            <th>Summary</th>
+          </tr>
+        </thead>
+        <tbody id="tripBody">
+          <tr><td colspan="5" class="muted">No trips yet</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer class="foot">
+    <span id="tripMeta">No active trip</span>
+    <span id="footNet">LAN dashboard · dark theme</span>
+  </footer>
+
+  <dialog id="bleGuide" class="guide">
+    <h2>Easy Bluetooth</h2>
+    <ol>
+      <li>Turn car ignition <strong>ON</strong> (engine can stay off).</li>
+      <li>Plug in the ELM327. Light should be on.</li>
+      <li>Close Torque / Car Scanner on your phone.</li>
+      <li>On the next screen, choose your scanner (OBD / OBDII / BLE).</li>
+    </ol>
+    <p class="hint">TV browsers usually cannot use Bluetooth. Connect here, then open the TV link on the TV.</p>
+    <div class="guide-actions">
+      <button type="button" class="btn ghost" id="btnGuideCancel">Cancel</button>
+      <button type="button" class="btn primary big" id="btnGuideGo">Continue</button>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js" type="module"></script>
+</body>
+</html>
